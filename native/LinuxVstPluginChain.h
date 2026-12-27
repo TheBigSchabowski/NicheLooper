@@ -35,7 +35,9 @@
  */
 class PluginChainManager {
 public:
-    static constexpr int kNumChains = 3;
+    static constexpr int kNumLiveChains = 3;
+    static constexpr int kLoopFxChain = 3;
+    static constexpr int kNumChains = 4;
 
     PluginChainManager();
     ~PluginChainManager();
@@ -74,8 +76,11 @@ public:
     // plugin at the new sample rate / block size.
     void prepare(int sampleRate, int maxFrames);
 
-    // Audio thread: processes the active chain in place on the mono buffer.
+    // Audio thread: processes the active live chain in place on the mono buffer.
     void processBlock(float* mono, int frames);
+
+    // Audio thread: processes an arbitrary chain (0..kNumChains-1), e.g. kLoopFxChain.
+    void processChain(int chain, float* mono, int frames);
 
     // Render/error counters per plugin plus block statistics - the ground
     // truth for "is audio actually flowing through the chain".

@@ -47,9 +47,13 @@ data class TransportUiState(
     val pluginScanDone: Boolean = false,
     val chains: List<List<String>> = List(TransportViewModel.CHAIN_COUNT) { emptyList() },
     val activeChain: Int = 0,
+    val loopFxPlugins: List<String> = emptyList(),
+    val loopFxEnabled: Boolean = true,
+    val loopFxMix: Float = 1f,
     val engineRunning: Boolean = false,
     val looperState: LooperState = LooperState.EMPTY,
     val positionFrames: Int = 0,
+    val countInBar: Int = 0,
     val loopLengthFrames: Int = 0,
     val maxLoopFrames: Int = 0,
     val sampleRate: Int = 0,
@@ -65,11 +69,20 @@ data class TransportUiState(
     val timeSignature: Int = 0,          // index into rhythm.timeSignatureNames
     val groove: Int = 0,                 // index into rhythm.grooveNames
     val countInEnabled: Boolean = false,
+    val countInBars: Int = 1,
     val rhythmVolume: Float = 1f,
     val loopVolume: Float = 1f,
     val loopMuted: Boolean = false,
     val autoLoopEnabled: Boolean = false,
-    val autoLoopBars: Int = 4,           // 4, 6 or 8
+    val autoLoopBars: Int = 4,           // 1..32
+    val recordedBars: Int = 0,
+    val barLengthFrames: Int = 0,
+    val arrangementLength: Int = 0,
+    val currentArrangementStep: Int = 0,
+    val currentBarFrame: Int = 0,
+    val arrangementStepMasks: List<Int> = emptyList(),
+    val barLevels: List<Float> = emptyList(),
+    val selectedArrangementStep: Int = 0,
     val inputPeak: Float = 0f,
     val fxPeak: Float = 0f,
     val outputPeak: Float = 0f,
@@ -82,6 +95,8 @@ data class TransportUiState(
     val keyBindings: KeyBindings = KeyBindings(),
     val capturingKeyFor: KeyAction? = null,
     val textFieldFocused: Boolean = false,
+    val numericFieldFocused: Boolean = false,
+    val focusClearRequest: Int = 0,
     val loopMode: LoopMode = LoopMode.NORMAL,
     val drumFilterOn: Boolean = true,       // play the drum-filtered take when there is one
     val drumFilterReady: Boolean = false,   // a drum-filtered version of the loop exists
@@ -90,6 +105,8 @@ data class TransportUiState(
     val bpmKeysDialogOpen: Boolean = false,
     val capturingBpmKey: Boolean = false,
     val bpmKeyDraft: Key? = null,        // key picked in the BPM-Tasten dialog, not yet saved
+    val theme: ThemeSettings = ThemeSettings(),
+    val themeDialogOpen: Boolean = false,
 )
 
 /**
@@ -137,11 +154,12 @@ class TransportViewModel {
         // Populate the preset menu (bank may be empty on a fresh install).
         refreshPresets()
 
-        // Load user-configured keyboard shortcuts.
+        // Load user-configured keyboard shortcuts and theme.
         scope.launch(Dispatchers.IO) {
             val loaded = KeyBindingsStore.load()
             val bpmKeys = BpmKeysStore.load()
-            _uiState.update { it.copy(keyBindings = loaded, bpmKeys = bpmKeys) }
+            val theme = ThemeStore.load()
+            _uiState.update { it.copy(keyBindings = loaded, bpmKeys = bpmKeys, theme = theme) }
         }
 
         // Poll the engine for playhead/state; also catches disconnects
@@ -163,13 +181,41 @@ class TransportViewModel {
                     val inPeak = AudioEngine.readInputPeak()
                     val fxPeak = AudioEngine.readFxPeak()
                     val outPeak = AudioEngine.readOutputPeak()
+                    val recBars = AudioEngine.recordedBars
+                    val barLen = AudioEngine.barLengthFrames
+                    val arrLen = AudioEngine.arrangementLength
+                    val curStep = AudioEngine.currentArrangementStep
+                    val barFrame = AudioEngine.currentBarFrame
+                    val masks = if (recBars > 0) {
+                        AudioEngine.arrangementStepMasks().take(AudioEngine.MAX_ARRANGEMENT_STEPS)
+                    } else {
+                        emptyList()
+                    }
+                    val levels = if (recBars > 0) {
+                        AudioEngine.barLevels().take(recBars)
+                    } else {
+                        emptyList()
+                    }
                     _uiState.update {
                         it.copy(
                             looperState = current,
                             // A new take, Clear or Load drops the filtered version.
                             drumFilterReady = it.drumFilterReady && AudioEngine.isDrumFilterReady,
                             positionFrames = AudioEngine.positionFrames,
+                            countInBar = AudioEngine.countInBar,
                             loopLengthFrames = AudioEngine.loopLengthFrames,
+                            recordedBars = recBars,
+                            barLengthFrames = barLen,
+                            arrangementLength = arrLen,
+                            currentArrangementStep = curStep,
+                            currentBarFrame = barFrame,
+                            arrangementStepMasks = masks,
+                            barLevels = levels,
+                            selectedArrangementStep = if (arrLen > 0) {
+                                it.selectedArrangementStep.coerceIn(0, arrLen - 1)
+                            } else {
+                                0
+                            },
                             // simple meter ballistics: instant attack, ~0.25s release
                             inputPeak = maxOf(inPeak, it.inputPeak * 0.8f),
                             fxPeak = maxOf(fxPeak, it.fxPeak * 0.8f),
@@ -237,17 +283,29 @@ class TransportViewModel {
                     AudioEngine.setTimeSignature(s.timeSignature)
                     AudioEngine.setGroove(s.groove)
                     AudioEngine.setCountIn(s.countInEnabled)
+                    AudioEngine.setCountInBars(s.countInBars)
                     AudioEngine.setRhythmVolume(s.rhythmVolume)
                     AudioEngine.setLoopVolume(if (s.loopMuted) 0f else s.loopVolume)
                     AudioEngine.setDrumFilter(s.drumFilterOn)
                     AudioEngine.setAutoLoopBars(if (s.autoLoopEnabled) s.autoLoopBars else 0)
+                    AudioEngine.setLoopFxEnabled(s.loopFxEnabled)
+                    AudioEngine.setLoopFxMix(s.loopFxMix)
                     _uiState.update {
                         it.copy(
                             engineRunning = true,
                             drumFilterReady = false,
                             looperState = LooperState.EMPTY,
                             positionFrames = 0,
+                            countInBar = 0,
                             loopLengthFrames = 0,
+                            recordedBars = 0,
+                            barLengthFrames = 0,
+                            arrangementLength = 0,
+                            currentArrangementStep = 0,
+                            currentBarFrame = 0,
+                            arrangementStepMasks = emptyList(),
+                            barLevels = emptyList(),
+                            selectedArrangementStep = 0,
                             maxLoopFrames = AudioEngine.maxLoopFrames,
                             sampleRate = AudioEngine.sampleRate,
                             framesPerBurst = AudioEngine.framesPerBurst,
@@ -282,7 +340,16 @@ class TransportViewModel {
                     drumFilterReady = false,
                     looperState = LooperState.EMPTY,
                     positionFrames = 0,
+                    countInBar = 0,
                     loopLengthFrames = 0,
+                    recordedBars = 0,
+                    barLengthFrames = 0,
+                    arrangementLength = 0,
+                    currentArrangementStep = 0,
+                    currentBarFrame = 0,
+                    arrangementStepMasks = emptyList(),
+                    barLevels = emptyList(),
+                    selectedArrangementStep = 0,
                     errorMessage = error,
                 )
             }
@@ -407,6 +474,66 @@ class TransportViewModel {
     private fun readChains(): List<List<String>> =
         (0 until CHAIN_COUNT).map { AudioEngine.chainPluginNames(it) }
 
+    private fun readLoopFxPlugins(): List<String> =
+        AudioEngine.chainPluginNames(AudioEngine.LOOP_FX_CHAIN)
+
+    // ---- Post-loop effects (chain 3, applied exclusively to looped audio) ----
+
+    fun setLoopFxEnabled(enabled: Boolean) {
+        AudioEngine.setLoopFxEnabled(enabled)
+        _uiState.update { it.copy(loopFxEnabled = enabled) }
+    }
+
+    fun setLoopFxMix(mix: Float) {
+        val clamped = mix.coerceIn(0f, 1f)
+        AudioEngine.setLoopFxMix(clamped)
+        _uiState.update { it.copy(loopFxMix = clamped) }
+    }
+
+    fun addLoopFxPlugin(pluginIndex: Int) {
+        scope.launch {
+            val ok = AudioEngine.chainAddPlugin(AudioEngine.LOOP_FX_CHAIN, pluginIndex)
+            val name = _uiState.value.availablePlugins.getOrNull(pluginIndex) ?: "?"
+            _uiState.update {
+                it.copy(
+                    loopFxPlugins = readLoopFxPlugins(),
+                    saveMessage = if (ok) null else "Loop-Effekt fehlgeschlagen: $name",
+                )
+            }
+        }
+    }
+
+    fun addLoopFxPluginFromPath(path: String) {
+        scope.launch {
+            val ok = AudioEngine.chainAddPluginFromPath(AudioEngine.LOOP_FX_CHAIN, path)
+            _uiState.update {
+                it.copy(
+                    loopFxPlugins = readLoopFxPlugins(),
+                    saveMessage = if (ok) null else "Loop-Effekt fehlgeschlagen: $path",
+                )
+            }
+        }
+    }
+
+    fun removeLoopFxPlugin(slot: Int) {
+        scope.launch {
+            AudioEngine.chainRemovePlugin(AudioEngine.LOOP_FX_CHAIN, slot)
+            _uiState.update { it.copy(loopFxPlugins = readLoopFxPlugins()) }
+        }
+    }
+
+    fun moveLoopFxPluginUp(slot: Int) {
+        if (slot <= 0) return
+        scope.launch {
+            AudioEngine.chainMovePlugin(AudioEngine.LOOP_FX_CHAIN, slot, slot - 1)
+            _uiState.update { it.copy(loopFxPlugins = readLoopFxPlugins()) }
+        }
+    }
+
+    fun openLoopFxPluginEditor(slot: Int) {
+        scope.launch { AudioEngine.openPluginEditor(AudioEngine.LOOP_FX_CHAIN, slot) }
+    }
+
     // ---- Named A/S/D presets ----
 
     /** Loads the saved-preset list (call before opening the menu). */
@@ -463,6 +590,7 @@ class TransportViewModel {
             _uiState.update {
                 it.copy(
                     chains = readChains(),
+                    loopFxPlugins = readLoopFxPlugins(),
                     activeChain = AudioEngine.activeChain,
                     saveMessage = result.fold(
                         onSuccess = { "Preset geladen: $name" },
@@ -658,6 +786,19 @@ class TransportViewModel {
         _uiState.update { it.copy(textFieldFocused = focused) }
     }
 
+    fun setNumericFieldFocused(focused: Boolean) {
+        _uiState.update { it.copy(numericFieldFocused = focused) }
+    }
+
+    fun requestClearFocus() {
+        _uiState.update {
+            it.copy(
+                numericFieldFocused = false,
+                focusClearRequest = it.focusClearRequest + 1,
+            )
+        }
+    }
+
     fun setCapturingKeyFor(action: KeyAction?) {
         _uiState.update { it.copy(capturingKeyFor = action) }
     }
@@ -787,6 +928,26 @@ class TransportViewModel {
         _uiState.update { it.copy(countInEnabled = enabled) }
     }
 
+    fun setCountInBars(bars: Int) {
+        val clamped = bars.coerceIn(1, 4)
+        AudioEngine.setCountInBars(clamped)
+        _uiState.update { it.copy(countInBars = clamped) }
+    }
+
+    fun openThemeDialog() {
+        _uiState.update { it.copy(themeDialogOpen = true) }
+    }
+
+    fun closeThemeDialog() {
+        _uiState.update { it.copy(themeDialogOpen = false) }
+    }
+
+    fun updateTheme(transform: (ThemeSettings) -> ThemeSettings) {
+        val next = transform(_uiState.value.theme)
+        _uiState.update { it.copy(theme = next) }
+        scope.launch(Dispatchers.IO) { ThemeStore.save(next) }
+    }
+
     fun setRhythmVolume(volume: Float) {
         AudioEngine.setRhythmVolume(volume)
         _uiState.update { it.copy(rhythmVolume = volume) }
@@ -815,10 +976,102 @@ class TransportViewModel {
     }
 
     fun setAutoLoopBars(bars: Int) {
+        val clamped = bars.coerceIn(1, AudioEngine.MAX_BARS)
         if (_uiState.value.autoLoopEnabled) {
-            AudioEngine.setAutoLoopBars(bars)
+            AudioEngine.setAutoLoopBars(clamped)
         }
-        _uiState.update { it.copy(autoLoopBars = bars) }
+        _uiState.update { it.copy(autoLoopBars = clamped) }
+    }
+
+    // ---- Bar arrangement sequencer ----
+
+    private fun syncArrangementSnapshot(selected: Int? = null) {
+        val len = AudioEngine.arrangementLength
+        val masks = AudioEngine.arrangementStepMasks().take(AudioEngine.MAX_ARRANGEMENT_STEPS)
+        _uiState.update { s ->
+            val nextSel = (selected ?: s.selectedArrangementStep).let {
+                if (len > 0) it.coerceIn(0, len - 1) else 0
+            }
+            s.copy(
+                arrangementLength = len,
+                arrangementStepMasks = masks,
+                selectedArrangementStep = nextSel,
+            )
+        }
+    }
+
+    fun selectArrangementStep(step: Int) {
+        val len = _uiState.value.arrangementLength
+        if (len <= 0) return
+        _uiState.update { it.copy(selectedArrangementStep = step.coerceIn(0, len - 1)) }
+    }
+
+    fun toggleArrangementCell(step: Int, barIndex: Int) {
+        val s = _uiState.value
+        if (!s.engineRunning || s.recordedBars <= 0) return
+        if (step < 0 || step >= AudioEngine.MAX_ARRANGEMENT_STEPS) return
+        if (barIndex < 0 || barIndex >= s.recordedBars) return
+        if (step >= s.arrangementLength) {
+            AudioEngine.setArrangementLength(step + 1)
+            AudioEngine.setArrangementStepBar(step, barIndex, true)
+        } else {
+            AudioEngine.toggleArrangementStepBar(step, barIndex)
+        }
+        syncArrangementSnapshot(selected = step)
+    }
+
+    fun paintArrangementCell(step: Int, sourceBar: Int, enabled: Boolean) {
+        val s = _uiState.value
+        if (!s.engineRunning || s.recordedBars <= 0) return
+        if (step < 0 || step >= AudioEngine.MAX_ARRANGEMENT_STEPS) return
+        if (step >= AudioEngine.arrangementLength) {
+            if (!enabled) return
+            AudioEngine.setArrangementLength(step + 1)
+        }
+        AudioEngine.setArrangementStepBar(step, sourceBar, enabled)
+        syncArrangementSnapshot(selected = step)
+    }
+
+    fun clearArrangementStep(step: Int) {
+        val s = _uiState.value
+        if (!s.engineRunning || s.recordedBars <= 0 || step !in 0 until s.arrangementLength) return
+        AudioEngine.setArrangementStepMask(step, 0)
+        syncArrangementSnapshot(selected = step)
+    }
+
+    fun setArrangementLength(len: Int) {
+        val s = _uiState.value
+        if (!s.engineRunning || s.recordedBars <= 0) return
+        AudioEngine.setArrangementLength(len.coerceIn(1, AudioEngine.MAX_ARRANGEMENT_STEPS))
+        syncArrangementSnapshot()
+    }
+
+    fun moveSelectedStep(delta: Int) {
+        val s = _uiState.value
+        if (!s.engineRunning || s.recordedBars <= 0 || s.arrangementLength <= 1) return
+        val from = s.selectedArrangementStep
+        val to = (from + delta).coerceIn(0, s.arrangementLength - 1)
+        if (from == to) return
+        AudioEngine.moveArrangementStep(from, to)
+        syncArrangementSnapshot(selected = to)
+    }
+
+    fun duplicateSelectedStep() {
+        val s = _uiState.value
+        if (!s.engineRunning || s.recordedBars <= 0 ||
+            s.arrangementLength <= 0 || s.arrangementLength >= AudioEngine.MAX_ARRANGEMENT_STEPS
+        ) return
+        val sel = s.selectedArrangementStep.coerceIn(0, s.arrangementLength - 1)
+        AudioEngine.duplicateArrangementStep(sel)
+        val newLen = AudioEngine.arrangementLength
+        syncArrangementSnapshot(selected = (sel + 1).coerceAtMost((newLen - 1).coerceAtLeast(0)))
+    }
+
+    fun resetArrangement() {
+        val s = _uiState.value
+        if (!s.engineRunning || s.recordedBars <= 0) return
+        AudioEngine.resetArrangement()
+        syncArrangementSnapshot(selected = 0)
     }
 
     /** Call on window close: stops audio and all polling. */

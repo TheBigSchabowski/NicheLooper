@@ -168,6 +168,8 @@ bool LinuxAudioEngine::start(int32_t inputIndex, int32_t outputIndex) {
     mMaxBlockFrames = kMaxBlockFrames;
     mMonoIn.assign(static_cast<size_t>(mMaxBlockFrames), 0.0f);
     mMonoOut.assign(static_cast<size_t>(mMaxBlockFrames), 0.0f);
+    mMonoRhythm.assign(static_cast<size_t>(mMaxBlockFrames), 0.0f);
+    mMonoLoopWet.assign(static_cast<size_t>(mMaxBlockFrames), 0.0f);
 
     if (ma_device_start(mDevice.get()) != MA_SUCCESS) {
         std::fprintf(stderr, "NicheLooper: failed to start duplex device\n");
@@ -274,15 +276,34 @@ void LinuxAudioEngine::processChunk(float* output, const float* input, int32_t n
         mFxPeak.store(fxPeak, std::memory_order_relaxed);
     }
 
-    mLooper.process(mMonoIn.data(), mMonoOut.data(), numFrames);
+    mLooper.process(mMonoIn.data(), mMonoOut.data(), numFrames, mMonoRhythm.data());
 
-    // Mix loop + (optional) live monitor, apply output gain, expand to all
+    // Post-loop effect chain: processes only the looped track (leaving
+    // drums, click, and live monitor clean), with bypass and Dry/Wet mix.
+    const bool loopFxOn = mLoopFxEnabled.load(std::memory_order_relaxed);
+    const float loopFxMix = std::clamp(mLoopFxMix.load(std::memory_order_relaxed), 0.0f, 1.0f);
+    if (loopFxOn && loopFxMix > 0.0f) {
+        if (loopFxMix >= 0.999f) {
+            mPlugins.processChain(PluginChainManager::kLoopFxChain, mMonoOut.data(), numFrames);
+        } else {
+            std::copy_n(mMonoOut.data(), numFrames, mMonoLoopWet.data());
+            mPlugins.processChain(PluginChainManager::kLoopFxChain, mMonoLoopWet.data(), numFrames);
+            const float dryMix = 1.0f - loopFxMix;
+            for (int32_t i = 0; i < numFrames; ++i) {
+                mMonoOut[static_cast<size_t>(i)] =
+                        mMonoOut[static_cast<size_t>(i)] * dryMix +
+                        mMonoLoopWet[static_cast<size_t>(i)] * loopFxMix;
+            }
+        }
+    }
+
+    // Mix loop + rhythm + (optional) live monitor, apply output gain, expand to all
     // output channels, and hard-limit as a final safety.
     const bool monitor = mMonitorEnabled.load(std::memory_order_relaxed);
     const float outGain = mOutputGain.load(std::memory_order_relaxed);
     float outPeak = 0.0f;
     for (int32_t i = 0; i < numFrames; ++i) {
-        float sample = mMonoOut[static_cast<size_t>(i)];
+        float sample = mMonoOut[static_cast<size_t>(i)] + mMonoRhythm[static_cast<size_t>(i)];
         if (monitor) {
             sample += mMonoIn[static_cast<size_t>(i)];
         }

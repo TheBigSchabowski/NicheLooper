@@ -1,5 +1,7 @@
 #pragma once
 
+#include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <vector>
@@ -63,14 +65,32 @@ enum class LooperCommand : int32_t {
  */
 class LooperEngine {
 public:
-    void prepare(int32_t sampleRate, int32_t maxLoopSeconds);
+    static constexpr int32_t kMaxBars = 32;
+    static constexpr int32_t kMaxArrangementSteps = 32;
+    static constexpr int32_t kMinCountInBars = 1;
+    static constexpr int32_t kMaxCountInBars = 4;
+    static constexpr int8_t kEmptyStep = -1;
+
+    static constexpr uint32_t barBit(int32_t bar) {
+        return (bar >= 0 && bar < kMaxBars) ? (1u << static_cast<uint32_t>(bar)) : 0u;
+    }
+    static constexpr uint32_t validBarsMask(int32_t bars) {
+        if (bars <= 0) return 0u;
+        if (bars >= kMaxBars) return 0xFFFFFFFFu;
+        return (1u << static_cast<uint32_t>(bars)) - 1u;
+    }
+
+    void prepare(int32_t sampleRate, int32_t maxLoopSeconds, bool enableDrumGate = true);
 
     void sendCommand(LooperCommand command);
 
     // Audio thread only. input/output are mono, numFrames samples each.
-    // output receives the loop playback plus click/drums; monitoring is
-    // mixed in by the caller so it works in every state.
-    void process(const float* input, float* output, int32_t numFrames);
+    // When rhythmOut is null, output receives loop playback plus click/drums.
+    // When rhythmOut is non-null, output receives only the loop playback and
+    // rhythmOut receives the click/drums separately (so callers can apply
+    // post-loop effects to the loop alone). Monitoring is mixed in by the caller.
+    void process(const float* input, float* output, int32_t numFrames,
+                 float* rhythmOut = nullptr);
 
     // App thread: copy the current loop into dest (up to maxSamples mono
     // samples). Returns the number of samples copied. No reallocation
@@ -109,6 +129,11 @@ public:
     void setCountInEnabled(bool enabled) {
         mCountInEnabled.store(enabled, std::memory_order_relaxed);
     }
+    void setCountInBars(int32_t bars) {
+        mCountInBars.store(std::clamp(bars, kMinCountInBars, kMaxCountInBars),
+                           std::memory_order_relaxed);
+    }
+    int32_t countInBars() const { return mCountInBars.load(std::memory_order_relaxed); }
 
     // Playback volume of the loop track only (recording stays full-scale so
     // the loop content itself is not attenuated). Changes glide over a few ms,
@@ -131,20 +156,46 @@ public:
         return static_cast<LooperState>(mState.load(std::memory_order_relaxed));
     }
     int32_t positionFrames() const { return mSharedPosition.load(std::memory_order_relaxed); }
+    int32_t countInBar() const { return mSharedCountInBar.load(std::memory_order_relaxed); }
     int32_t loopLengthFrames() const { return mSharedLoopLength.load(std::memory_order_relaxed); }
     int32_t maxLoopFrames() const { return mMaxFrames; }
+
+    // ---- Bar arrangement sequencer (UI thread API, lock-free with audio thread) ----
+    int32_t recordedBars() const { return mSharedRecordedBars.load(std::memory_order_acquire); }
+    int32_t barLengthFrames() const { return mSharedBarLengthFrames.load(std::memory_order_acquire); }
+    int32_t arrangementLength() const { return mArrangementLen.load(std::memory_order_acquire); }
+    int32_t currentArrangementStep() const {
+        return mSharedArrangementStep.load(std::memory_order_relaxed);
+    }
+    int32_t currentBarFrame() const { return mSharedBarFrame.load(std::memory_order_relaxed); }
+    int8_t arrangementStep(int32_t step) const;
+    void setArrangementStep(int32_t step, int8_t sourceBar);
+    uint32_t arrangementStepMask(int32_t step) const;
+    void setArrangementStepMask(int32_t step, uint32_t mask);
+    void toggleArrangementStepBar(int32_t step, int32_t barIndex);
+    void setArrangementStepBar(int32_t step, int32_t barIndex, bool enabled);
+    void setArrangementLength(int32_t len);
+    void swapArrangementSteps(int32_t a, int32_t b);
+    void moveArrangementStep(int32_t from, int32_t to);
+    void duplicateArrangementStep(int32_t step);
+    void removeArrangementStep(int32_t step);
+    void resetArrangement();
+    void computeBarLevels(float* outLevels, int32_t maxBars) const;
 
 private:
     void applyCommand(LooperCommand command, const RhythmParams& rp);
     void startRecording(const RhythmParams& rp);
     void armAutoClose(const RhythmParams& rp);
-    void finalizeLoop();
+    void finalizeLoop(int32_t framesPerBar);
     void finalizeLoopQuantized(const RhythmParams& rp);
+    void initBarsAndArrangement(int32_t framesPerBar, int32_t initialOffsetFrames = 0);
+    void clearBarsAndArrangement();
     // Loop sample at pos as heard: original, filtered, or the crossfade between.
     float playbackSample(int32_t pos) const {
         const float original = mBuffer[pos];
-        return mCleanMixNow > 0.0f ? original + (mCleanBuffer[pos] - original) * mCleanMixNow
-                                   : original;
+        return (mCleanMixNow > 0.0f && !mCleanBuffer.empty())
+                ? original + (mCleanBuffer[pos] - original) * mCleanMixNow
+                : original;
     }
     void setState(LooperState state) {
         mState.store(static_cast<int32_t>(state), std::memory_order_relaxed);
@@ -176,19 +227,37 @@ private:
     bool mSyncRecording = false;     // audio thread only, quantize this recording
     float mLoopGainNow = 1.0f;       // audio thread only, smoothed mLoopGain
     float mLoopGainCoeff = 1.0f;     // audio thread only, per-frame glide factor
+    int32_t mRecordedBars = 0;       // audio thread only
+    int32_t mBarLengthFrames = 0;    // audio thread only
+    int32_t mArrStep = 0;            // audio thread only
+    int32_t mArrFrameInBar = 0;      // audio thread only
+    float mLastLoopSample = 0.0f;    // audio thread only
+    float mJumpFadeFrom = 0.0f;      // audio thread only
+    int32_t mJumpFadeRemaining = 0;  // audio thread only
+    int32_t mJumpFadeTotal = 1;      // audio thread only
+    int8_t mPrevPlayedBar = kEmptyStep; // audio thread only
 
     RhythmSection mRhythm;
 
     std::atomic<int32_t> mCommand{static_cast<int32_t>(LooperCommand::None)};
     std::atomic<int32_t> mState{static_cast<int32_t>(LooperState::Empty)};
     std::atomic<int32_t> mSharedPosition{0};
+    std::atomic<int32_t> mSharedCountInBar{0};
     std::atomic<int32_t> mSharedLoopLength{0};
     std::atomic<int32_t> mPendingLoadLength{0};
     std::atomic<bool> mCountInEnabled{false};
+    std::atomic<int32_t> mCountInBars{1};
     std::atomic<float> mLoopGain{1.0f};
     std::atomic<int32_t> mAutoLoopBars{0};
     std::atomic<bool> mFoldEnabled{true};
     std::atomic<int32_t> mTake{0};   // counts takes, so prepareDrumFilter() notices a new one
     std::atomic<bool> mCleanReady{false};
     std::atomic<bool> mDrumFilterOn{true};
+
+    std::array<std::atomic<uint32_t>, kMaxArrangementSteps> mArrangement{};
+    std::atomic<int32_t> mArrangementLen{0};
+    std::atomic<int32_t> mSharedRecordedBars{0};
+    std::atomic<int32_t> mSharedBarLengthFrames{0};
+    std::atomic<int32_t> mSharedArrangementStep{0};
+    std::atomic<int32_t> mSharedBarFrame{0};
 };

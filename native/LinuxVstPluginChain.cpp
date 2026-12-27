@@ -68,7 +68,7 @@ namespace LinuxVst = Steinberg::Linux;
 namespace {
 
 constexpr uint32_t kBankMagic = 0x314B4C4Eu;  // "NLK1", little-endian
-constexpr int32_t kBankVersion = 1;
+constexpr int32_t kBankVersion = 2;
 
 // ---------------------------------------------------------------------------
 // Logging and paths
@@ -2076,7 +2076,7 @@ void PluginChainManager::openEditor(int chain, int slot) {
 }
 
 void PluginChainManager::setActiveChain(int index) {
-    if (index < 0 || index >= kNumChains) {
+    if (index < 0 || index >= kNumLiveChains) {
         return;
     }
     mImpl->active.store(index, std::memory_order_relaxed);
@@ -2111,12 +2111,19 @@ void PluginChainManager::prepare(int sampleRate, int maxFrames) {
 }
 
 void PluginChainManager::processBlock(float* mono, int frames) {
+    processChain(mImpl->active.load(std::memory_order_relaxed), mono, frames);
+}
+
+void PluginChainManager::processChain(int chain, float* mono, int frames) {
+    if (chain < 0 || chain >= kNumChains) {
+        return;
+    }
     std::unique_lock<std::mutex> guard(mImpl->lock, std::try_to_lock);
     if (!guard.owns_lock()) {
         mImpl->blocksSkippedLock.fetch_add(1, std::memory_order_relaxed);
         return;
     }
-    auto& plugins = mImpl->chains[mImpl->active.load(std::memory_order_relaxed)];
+    auto& plugins = mImpl->chains[chain];
     if (!plugins.empty()) {
         mImpl->blocksProcessed.fetch_add(1, std::memory_order_relaxed);
     }
@@ -2188,15 +2195,17 @@ bool PluginChainManager::loadBank(const uint8_t* data, size_t size) {
     int32_t version = 0;
     int32_t active = 0;
     if (!reader.readInt(&magic) || magic != static_cast<int32_t>(kBankMagic) || !reader.readInt(&version) ||
-        version != kBankVersion || !reader.readInt(&active)) {
+        (version != 1 && version != kBankVersion) || !reader.readInt(&active)) {
         return false;
     }
-    if (active < 0 || active >= kNumChains) {
+    if (active < 0 || active >= kNumLiveChains) {
         active = 0;
     }
 
+    const int chainsToRead = (version == 1) ? kNumLiveChains : kNumChains;
     std::array<std::vector<PluginSpec>, kNumChains> specs;
-    for (auto& chainSpecs : specs) {
+    for (int c = 0; c < chainsToRead; ++c) {
+        auto& chainSpecs = specs[static_cast<size_t>(c)];
         int32_t count = 0;
         if (!reader.readInt(&count) || count < 0 || count > 64) {
             return false;

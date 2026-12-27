@@ -25,18 +25,18 @@ oder JACK unter Linux) über JNI.
    bleiben, ohne dass macOS erneut fragt — siehe „Fehlerbehebung“.
 4. Input/Output-Gerät wählen, **START ENGINE** — loslegen.
 
-> Aktuelle Version: [**NicheLooper 1.3.0**](https://github.com/TheBigSchabowski/NicheLooper/releases/tag/v1.3.0)
-> — Builds für **macOS (`.dmg`)**, **Linux (`.deb` / `.tar.gz`)**, **Windows (`.msi`)** und **Android (`.apk`)** direkt von der Releases-Seite laden.
+> Aktuelle Version: [**NicheLooper 1.4.0**](https://github.com/TheBigSchabowski/NicheLooper/releases/tag/v1.4.0)
+> — Builds für **macOS (`.dmg`)**, **Linux (`.deb` / `.tar.gz` / VST3 `.tar.gz`)**, **Windows (`.msi`)** und **Android (`.apk`)** direkt von der Releases-Seite laden.
 
 ### Linux
 
-Für Linux baut `tools/build-linux.sh` zwei Pakete, die zu einem
-[Release](https://github.com/TheBigSchabowski/NicheLooper/releases) gehören:
+Für Linux baut `tools/build-linux.sh` die Release-Pakete in `dist/linux`:
 
 | Datei | Hinweis |
 |---|---|
-| `NicheLooper_<version>_linux-amd64.deb` | Ubuntu 24.04 und neuer, Debian 13 und neuer, Mint u. a. (x86-64) |
-| `NicheLooper_<version>_linux-amd64.tar.gz` | jede andere Distribution, ohne Installation |
+| `NicheLooper_<version>_linux-<arch>.deb` | Ubuntu 24.04 und neuer, Debian 13 und neuer, Mint u. a. (wenn `dpkg-deb` installiert ist) |
+| `NicheLooper_<version>_linux-<arch>.tar.gz` | jede Linux-Distribution, ohne Installation |
+| `NicheLooper_<version>_linux-<arch>_vst3.tar.gz` | natives Linux-**VST3-Plugin** (`NicheLooper.vst3` für `~/.vst3/`) |
 
 - **DEB:** `sudo apt install ./NicheLooper_<version>_linux-amd64.deb` installiert die App samt Java und
   legt „NicheLooper“ ins Anwendungsmenü (Audio); gestartet wird auch mit `/opt/nichelooper/bin/NicheLooper`.
@@ -126,10 +126,24 @@ Das Info.plist enthält bereits `NSMicrophoneUsageDescription`.
    springt automatisch auf deren ersten Groove. Beide Tabellen stehen in
    `native/RhythmSection.cpp` — ein neuer Groove ist ein Eintrag in
    `kGrooves`, die UI liest Namen und Zuordnung über JNI aus.
-   - **Count-in** ist immer genau 2 volle Takte und startet das Drum-Pattern
-     beim REC-Druck neu auf Zählzeit 1. Ohne Count-in bleibt es beim alten
-     Verhalten: REC klinkt sich auf die nächste Taktlinie ein, ohne das
-     Raster zu verschieben.
+   - **Count-in** ist frei einstellbar (**1–4 Takte**, Standard: **1 Takt**) und
+     startet das Drum-Pattern beim REC-Druck neu auf Zählzeit 1 (mit klarer
+     Takt-/Beat-Fortschrittsanzeige). Ohne Count-in bleibt es beim alten Verhalten:
+     REC klinkt sich auf die nächste Taktlinie ein, ohne das Raster zu verschieben.
+   - **Auto-Loop (1–32 Takte):** Über Schnellwahl-Chips, `−`/`+` oder direkte
+     Zahleneingabe lassen sich bis zu 32 Takte vorwählen.
+   - **Hydrogen-Style Takt-Sequencer & Zweistimmigkeit:** Nach der Aufnahme lassen sich
+     einzelne Takte verschieben, stummschalten, beliebig oft wiederholen und pro Schritt
+     **mehrfach kombinieren** (z. B. `T1+T2` gleichzeitig für zweistimmige Loops) — mit
+     klickfreien Übergangs-Crossfades.
+   - **Loop-Effekte (Post-Loop):** Direkt unter dem Takt-Sequencer sitzt eine eigene
+     Effektkette mit Bypass und Dry/Wet-Mix, die ausschließlich auf den geloopten Track
+     wirkt (Drums, Klick und Live-Signal bleiben sauber).
+   - **Bordeauxrot-Theme & Hex-Farben:** Über **Farben** oben rechts lässt sich das
+     dunkelrote Widder-Design mit eigenen `#RRGGBB`-Hexcodes anpassen und speichern.
+   - **Natives Linux-VST3-Plugin (`NicheLooper.vst3`):** Unter `vst3/` entsteht mit
+     CMake ein eigenständiges VST3-Effekt-Plugin (u. a. für SoundCraft) mit eingebettetem
+     Drum-Kit, 32-Takt-Sequencer inkl. Mehrfachauswahl und Bordeauxrot-GUI.
    - **Mute (`M`)** schaltet nur die Drums stumm, die Takt-Clock läuft
      weiter — der Wiedereinstieg landet also immer im Groove. Bereits
      angeschlagene Schläge klingen aus; das Metronom bleibt hörbar.
@@ -190,7 +204,7 @@ Amp-Sound auf; Umschalten ändert nur den Live-Sound, nie fertige Loops.
     - **`L`** — Looper-Modus wechseln: **Normal** (REC auf einen Loop nimmt neu auf) oder
       **Einmal-Aufnahme** (einmal aufnehmen, danach starten/stoppen REC, `R` und Leertaste den
       Loop nur noch — neu aufnehmen erst nach CLEAR; Overdub bleibt auf `O`). Bis der Loop steht,
-      verhält sich alles wie im normalen Modus: Count-in, Auto-Loop (4/6/8 Takte) und das Schließen
+      verhält sich alles wie im normalen Modus: Count-in, Auto-Loop (1–32 Takte) und das Schließen
       der Aufnahme. Gedacht fürs Loopen ohne Interface, z. B. Akustikgitarre vor dem Mac-Mikrofon:
       Der Eingang wird nur aufgenommen, nie mitgehört („Monitor input“ ist in dem Modus aus), und
       nach dem Schließen wird nichts nachgefaltet — so gibt es über die Lautsprecher keine

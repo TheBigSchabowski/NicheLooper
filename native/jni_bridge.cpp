@@ -286,6 +286,17 @@ Java_nichelooper_audio_AudioEngine_nativeSetCountIn(
 }
 
 JNIEXPORT void JNICALL
+Java_nichelooper_audio_AudioEngine_nativeSetCountInBars(
+        JNIEnv* /*env*/, jobject /*thiz*/, jint bars) {
+    gEngine.looper().setCountInBars(bars);
+}
+
+JNIEXPORT jint JNICALL
+Java_nichelooper_audio_AudioEngine_nativeGetCountInBar(JNIEnv* /*env*/, jobject /*thiz*/) {
+    return gEngine.looper().countInBar();
+}
+
+JNIEXPORT void JNICALL
 Java_nichelooper_audio_AudioEngine_nativeSetLoopVolume(
         JNIEnv* /*env*/, jobject /*thiz*/, jfloat gain) {
     gEngine.looper().setLoopGain(gain);
@@ -301,6 +312,127 @@ JNIEXPORT void JNICALL
 Java_nichelooper_audio_AudioEngine_nativeSetAutoLoopBars(
         JNIEnv* /*env*/, jobject /*thiz*/, jint bars) {
     gEngine.looper().setAutoLoopBars(bars);
+}
+
+// ---- Bar arrangement sequencer ----
+
+JNIEXPORT jint JNICALL
+Java_nichelooper_audio_AudioEngine_nativeGetRecordedBars(JNIEnv* /*env*/, jobject /*thiz*/) {
+    return gEngine.looper().recordedBars();
+}
+
+JNIEXPORT jint JNICALL
+Java_nichelooper_audio_AudioEngine_nativeGetBarLengthFrames(JNIEnv* /*env*/, jobject /*thiz*/) {
+    return gEngine.looper().barLengthFrames();
+}
+
+JNIEXPORT jint JNICALL
+Java_nichelooper_audio_AudioEngine_nativeGetArrangementLength(JNIEnv* /*env*/, jobject /*thiz*/) {
+    return gEngine.looper().arrangementLength();
+}
+
+JNIEXPORT jint JNICALL
+Java_nichelooper_audio_AudioEngine_nativeGetCurrentArrangementStep(
+        JNIEnv* /*env*/, jobject /*thiz*/) {
+    return gEngine.looper().currentArrangementStep();
+}
+
+JNIEXPORT jint JNICALL
+Java_nichelooper_audio_AudioEngine_nativeGetCurrentBarFrame(JNIEnv* /*env*/, jobject /*thiz*/) {
+    return gEngine.looper().currentBarFrame();
+}
+
+JNIEXPORT jintArray JNICALL
+Java_nichelooper_audio_AudioEngine_nativeGetArrangementSteps(JNIEnv* env, jobject /*thiz*/) {
+    constexpr int32_t n = LooperEngine::kMaxArrangementSteps;
+    jint buf[n];
+    for (int32_t i = 0; i < n; ++i) {
+        buf[i] = static_cast<jint>(gEngine.looper().arrangementStep(i));
+    }
+    jintArray result = env->NewIntArray(n);
+    if (result != nullptr) {
+        env->SetIntArrayRegion(result, 0, n, buf);
+    }
+    return result;
+}
+
+JNIEXPORT jfloatArray JNICALL
+Java_nichelooper_audio_AudioEngine_nativeGetBarLevels(JNIEnv* env, jobject /*thiz*/) {
+    constexpr int32_t n = LooperEngine::kMaxBars;
+    float levels[n]{};
+    gEngine.looper().computeBarLevels(levels, n);
+    jfloatArray result = env->NewFloatArray(n);
+    if (result != nullptr) {
+        env->SetFloatArrayRegion(result, 0, n, levels);
+    }
+    return result;
+}
+
+JNIEXPORT void JNICALL
+Java_nichelooper_audio_AudioEngine_nativeSetArrangementStep(
+        JNIEnv* /*env*/, jobject /*thiz*/, jint step, jint sourceBar) {
+    gEngine.looper().setArrangementStep(step, static_cast<int8_t>(sourceBar));
+}
+
+JNIEXPORT jintArray JNICALL
+Java_nichelooper_audio_AudioEngine_nativeGetArrangementStepMasks(JNIEnv* env, jobject /*thiz*/) {
+    constexpr int32_t n = LooperEngine::kMaxArrangementSteps;
+    jint buf[n];
+    for (int32_t i = 0; i < n; ++i) {
+        buf[i] = static_cast<jint>(gEngine.looper().arrangementStepMask(i));
+    }
+    jintArray result = env->NewIntArray(n);
+    if (result != nullptr) {
+        env->SetIntArrayRegion(result, 0, n, buf);
+    }
+    return result;
+}
+
+JNIEXPORT void JNICALL
+Java_nichelooper_audio_AudioEngine_nativeSetArrangementStepMask(
+        JNIEnv* /*env*/, jobject /*thiz*/, jint step, jint mask) {
+    gEngine.looper().setArrangementStepMask(step, static_cast<uint32_t>(mask));
+}
+
+JNIEXPORT void JNICALL
+Java_nichelooper_audio_AudioEngine_nativeToggleArrangementStepBar(
+        JNIEnv* /*env*/, jobject /*thiz*/, jint step, jint barIndex) {
+    gEngine.looper().toggleArrangementStepBar(step, barIndex);
+}
+
+JNIEXPORT void JNICALL
+Java_nichelooper_audio_AudioEngine_nativeSetArrangementStepBar(
+        JNIEnv* /*env*/, jobject /*thiz*/, jint step, jint barIndex, jboolean enabled) {
+    gEngine.looper().setArrangementStepBar(step, barIndex, enabled == JNI_TRUE);
+}
+
+JNIEXPORT void JNICALL
+Java_nichelooper_audio_AudioEngine_nativeSetArrangementLength(
+        JNIEnv* /*env*/, jobject /*thiz*/, jint len) {
+    gEngine.looper().setArrangementLength(len);
+}
+
+JNIEXPORT void JNICALL
+Java_nichelooper_audio_AudioEngine_nativeMoveArrangementStep(
+        JNIEnv* /*env*/, jobject /*thiz*/, jint from, jint to) {
+    gEngine.looper().moveArrangementStep(from, to);
+}
+
+JNIEXPORT void JNICALL
+Java_nichelooper_audio_AudioEngine_nativeDuplicateArrangementStep(
+        JNIEnv* /*env*/, jobject /*thiz*/, jint step) {
+    gEngine.looper().duplicateArrangementStep(step);
+}
+
+JNIEXPORT void JNICALL
+Java_nichelooper_audio_AudioEngine_nativeRemoveArrangementStep(
+        JNIEnv* /*env*/, jobject /*thiz*/, jint step) {
+    gEngine.looper().removeArrangementStep(step);
+}
+
+JNIEXPORT void JNICALL
+Java_nichelooper_audio_AudioEngine_nativeResetArrangement(JNIEnv* /*env*/, jobject /*thiz*/) {
+    gEngine.looper().resetArrangement();
 }
 
 JNIEXPORT void JNICALL
@@ -372,6 +504,18 @@ Java_nichelooper_audio_AudioEngine_nativeSetActiveChain(
 JNIEXPORT jint JNICALL
 Java_nichelooper_audio_AudioEngine_nativeGetActiveChain(JNIEnv* /*env*/, jobject /*thiz*/) {
     return gEngine.plugins().activeChain();
+}
+
+JNIEXPORT void JNICALL
+Java_nichelooper_audio_AudioEngine_nativeSetLoopFxEnabled(
+        JNIEnv* /*env*/, jobject /*thiz*/, jboolean enabled) {
+    gEngine.setLoopFxEnabled(enabled == JNI_TRUE);
+}
+
+JNIEXPORT void JNICALL
+Java_nichelooper_audio_AudioEngine_nativeSetLoopFxMix(
+        JNIEnv* /*env*/, jobject /*thiz*/, jfloat mix) {
+    gEngine.setLoopFxMix(mix);
 }
 
 JNIEXPORT jstring JNICALL

@@ -1,9 +1,6 @@
 #!/bin/bash
-# Baut die Linux-Pakete, ein .deb und ein portables .tar.gz, und legt beide, für ein
-# GitHub-Release umbenannt, zusammen mit SHA256-Prüfsummen in dist/linux ab. jpackage baut
-# für das System, auf dem es läuft, daher geht das nur unter Linux; das .deb braucht
-# dpkg-deb und fakeroot, die native Engine g++ und libx11-dev, das VST3-SDK kommt aus dem
-# Submodul (siehe README).
+# Baut die Linux-Pakete (Standalone-App, VST3-Plugin und optional .deb auf Debian/Ubuntu)
+# und legt sie zusammen mit SHA256-Prüfsummen in dist/linux ab.
 #
 #   ./tools/build-linux.sh
 set -euo pipefail
@@ -16,19 +13,42 @@ VERSION="$(sed -n 's/^ *packageVersion = "\(.*\)"$/\1/p' build.gradle.kts | head
 ARCH="$(dpkg --print-architecture 2>/dev/null || uname -m)"
 OUT_DIR="dist/linux"
 
-echo "==> Tests, DEB und portables Paket..."
-./gradlew test packageDeb createDistributable
+echo "==> VST3-Plugin bauen & C++-Tests ausführen..."
+cmake -S vst3 -B build-vst3 -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build build-vst3
+./build-vst3/looper_engine_test
 
-DEB="$(ls build/compose/binaries/main/deb/*.deb 2>/dev/null | head -n 1)"
+echo "==> Gradle-Tests und Standalone-App bauen..."
+./gradlew test createDistributable
+
 APP_DIR="build/compose/binaries/main/app"
-for artifact in "$DEB" "$APP_DIR/NicheLooper/bin/NicheLooper"; do
-  [ -s "$artifact" ] || { echo "Build-Artefakt fehlt: $artifact" >&2; exit 1; }
-done
+[ -s "$APP_DIR/NicheLooper/bin/NicheLooper" ] || {
+  echo "Build-Artefakt fehlt: $APP_DIR/NicheLooper/bin/NicheLooper" >&2
+  exit 1
+}
 
 mkdir -p "$OUT_DIR"
 rm -f "$OUT_DIR"/*
-cp "$DEB" "$OUT_DIR/NicheLooper_${VERSION}_linux-${ARCH}.deb"
+
+if command -v dpkg-deb >/dev/null 2>&1; then
+  echo "==> DEB-Paket bauen..."
+  ./gradlew packageDeb
+  DEB="$(ls build/compose/binaries/main/deb/*.deb 2>/dev/null | head -n 1)"
+  [ -s "$DEB" ] || { echo "DEB-Artefakt fehlt" >&2; exit 1; }
+  cp "$DEB" "$OUT_DIR/NicheLooper_${VERSION}_linux-${ARCH}.deb"
+else
+  echo "==> Hinweis: dpkg-deb nicht gefunden — .deb übersprungen (nur .tar.gz + VST3)."
+fi
+
 tar -C "$APP_DIR" -czf "$OUT_DIR/NicheLooper_${VERSION}_linux-${ARCH}.tar.gz" NicheLooper
-(cd "$OUT_DIR" && sha256sum *.deb *.tar.gz > SHA256SUMS.txt)
+tar -C "build-vst3" -czf "$OUT_DIR/NicheLooper_${VERSION}_linux-${ARCH}_vst3.tar.gz" NicheLooper.vst3
+
+(
+  cd "$OUT_DIR"
+  shopt -s nullglob
+  files=( *.deb *.tar.gz )
+  sha256sum "${files[@]}" > SHA256SUMS.txt
+)
+
 echo "==> Fertig:"
 ls -la "$OUT_DIR"

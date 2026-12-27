@@ -557,7 +557,7 @@ void PluginChainManager::openEditor(int chain, int slot) {
 }
 
 void PluginChainManager::setActiveChain(int index) {
-    if (index >= 0 && index < kNumChains) {
+    if (index >= 0 && index < kNumLiveChains) {
         mImpl->active.store(index, std::memory_order_relaxed);
     }
 }
@@ -583,12 +583,19 @@ void PluginChainManager::prepare(int sampleRate, int maxFrames) {
 }
 
 void PluginChainManager::processBlock(float* mono, int frames) {
+    processChain(mImpl->active.load(std::memory_order_relaxed), mono, frames);
+}
+
+void PluginChainManager::processChain(int chainIdx, float* mono, int frames) {
+    if (chainIdx < 0 || chainIdx >= kNumChains) {
+        return;
+    }
     std::unique_lock<std::mutex> guard(mImpl->lock, std::try_to_lock);
     if (!guard.owns_lock()) {
         mImpl->blocksSkippedLock.fetch_add(1, std::memory_order_relaxed);
         return;  // edit in progress → this block stays dry
     }
-    auto& chain = mImpl->chains[mImpl->active.load(std::memory_order_relaxed)];
+    auto& chain = mImpl->chains[chainIdx];
     if (!chain.empty()) {
         mImpl->blocksProcessed.fetch_add(1, std::memory_order_relaxed);
     }
@@ -804,7 +811,7 @@ bool PluginChainManager::loadBank(const uint8_t* data, size_t size) {
             old[c] = std::move(mImpl->chains[c]);
             mImpl->chains[c] = std::move(built[c]);
         }
-        if (active >= 0 && active < kNumChains) {
+        if (active >= 0 && active < kNumLiveChains) {
             mImpl->active.store(active, std::memory_order_relaxed);
         }
     }

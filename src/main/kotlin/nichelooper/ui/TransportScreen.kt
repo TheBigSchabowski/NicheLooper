@@ -21,6 +21,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -36,11 +37,13 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Slider
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -51,12 +54,20 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import java.util.Locale
+import nichelooper.audio.AudioEngine
 import nichelooper.audio.LooperState
 import nichelooper.audio.SavedLoop
 import nichelooper.platform.Platform
@@ -65,7 +76,7 @@ private val RecordRed = Color(0xFFE53935)
 private val OverdubOrange = Color(0xFFFB8C00)
 private val PlayGreen = Color(0xFF43A047)
 
-private val AutoLoopBarChoices = listOf(4, 6, 8)
+private val AutoLoopBarChoices = listOf(1, 2, 4, 6, 8, 12, 16, 24, 32)
 private val ChainActions = listOf(KeyAction.CHAIN_1, KeyAction.CHAIN_2, KeyAction.CHAIN_3)
 
 private fun framesPerBeat(sampleRate: Int, bpm: Int): Int =
@@ -77,6 +88,12 @@ private fun TransportUiState.beatsPerBar(): Int = rhythm.beatsPerBar(timeSignatu
 @Composable
 fun TransportScreen(viewModel: TransportViewModel) {
     val state by viewModel.uiState.collectAsState()
+    val focusManager = LocalFocusManager.current
+    LaunchedEffect(state.focusClearRequest) {
+        if (state.focusClearRequest > 0) {
+            focusManager.clearFocus()
+        }
+    }
 
     Column(
         modifier = Modifier
@@ -91,15 +108,35 @@ fun TransportScreen(viewModel: TransportViewModel) {
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Text(
-                text = "NicheLooper",
-                style = MaterialTheme.typography.headlineSmall,
-                fontWeight = FontWeight.Bold,
-            )
             Row(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
+                Text(
+                    text = "NicheLooper",
+                    style = MaterialTheme.typography.headlineSmall,
+                    fontWeight = FontWeight.Bold,
+                )
+                Surface(
+                    shape = RoundedCornerShape(6.dp),
+                    color = MaterialTheme.colorScheme.primaryContainer,
+                ) {
+                    Text(
+                        text = "v1.4",
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                }
+            }
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                OutlinedButton(onClick = viewModel::openThemeDialog) {
+                    Text("Farben")
+                }
                 KeyBindingsButton(
                     state = state,
                     onCapture = viewModel::setCapturingKeyFor,
@@ -295,6 +332,15 @@ fun TransportScreen(viewModel: TransportViewModel) {
             )
         }
 
+        if (state.themeDialogOpen) {
+            ThemeSettingsDialog(
+                theme = state.theme,
+                onUpdateTheme = viewModel::updateTheme,
+                onTextFieldFocused = viewModel::setTextFieldFocused,
+                onDismiss = viewModel::closeThemeDialog,
+            )
+        }
+
         if (state.bpmKeysDialogOpen) {
             BpmKeysDialog(
                 state = state,
@@ -306,12 +352,37 @@ fun TransportScreen(viewModel: TransportViewModel) {
             )
         }
 
+        BarSequencerCard(
+            state = state,
+            onSelectStep = viewModel::selectArrangementStep,
+            onToggleCell = viewModel::toggleArrangementCell,
+            onPaintCell = viewModel::paintArrangementCell,
+            onClearStep = viewModel::clearArrangementStep,
+            onSetLength = viewModel::setArrangementLength,
+            onMoveStep = viewModel::moveSelectedStep,
+            onDuplicateStep = viewModel::duplicateSelectedStep,
+            onReset = viewModel::resetArrangement,
+            onNumericFieldFocused = viewModel::setNumericFieldFocused,
+        )
+
+        LoopFxCard(
+            state = state,
+            onToggleEnabled = viewModel::setLoopFxEnabled,
+            onMix = viewModel::setLoopFxMix,
+            onAddPlugin = viewModel::addLoopFxPlugin,
+            onAddPluginFromPath = viewModel::addLoopFxPluginFromPath,
+            onRemovePlugin = viewModel::removeLoopFxPlugin,
+            onMovePluginUp = viewModel::moveLoopFxPluginUp,
+            onOpenEditor = viewModel::openLoopFxPluginEditor,
+        )
+
         RhythmCard(
             state = state,
             onBpm = viewModel::setBpm,
             onOpenBpmKeys = viewModel::openBpmKeysDialog,
             onMetronome = viewModel::setMetronome,
             onCountIn = viewModel::setCountIn,
+            onCountInBars = viewModel::setCountInBars,
             onDrums = viewModel::setDrums,
             onToggleMute = viewModel::toggleDrumsMute,
             onTimeSignature = viewModel::setTimeSignature,
@@ -319,9 +390,10 @@ fun TransportScreen(viewModel: TransportViewModel) {
             onAutoLoop = viewModel::setAutoLoop,
             onAutoLoopBars = viewModel::setAutoLoopBars,
             onVolume = viewModel::setRhythmVolume,
+            onNumericFieldFocused = viewModel::setNumericFieldFocused,
         )
 
-        Card(modifier = Modifier.fillMaxWidth()) {
+        StudioCard {
             Column(
                 modifier = Modifier.padding(16.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -407,7 +479,7 @@ private fun DeviceCard(
     onStart: () -> Unit,
     onStop: () -> Unit,
 ) {
-    Card(modifier = Modifier.fillMaxWidth()) {
+    StudioCard {
         Column(
             modifier = Modifier.padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -528,7 +600,7 @@ private fun ChainsCard(
     onMovePluginUp: (Int) -> Unit,
     onOpenEditor: (Int) -> Unit,
 ) {
-    Card(modifier = Modifier.fillMaxWidth()) {
+    StudioCard {
         Column(
             modifier = Modifier.padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -571,65 +643,20 @@ private fun ChainsCard(
                 )
             }
             plugins.forEachIndexed { slot, name ->
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                ) {
-                    Text(
-                        "${slot + 1}.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.width(20.dp),
-                    )
-                    Text(
-                        name.substringAfter(": "),
-                        style = MaterialTheme.typography.bodyMedium,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier
-                            .weight(1f)
-                            .clickable { onOpenEditor(slot) },
-                    )
-                    TextButton(
-                        onClick = { onMovePluginUp(slot) },
-                        enabled = slot > 0,
-                        contentPadding = PaddingValues(horizontal = 8.dp),
-                    ) { Text("↑") }
-                    TextButton(
-                        onClick = { onOpenEditor(slot) },
-                        contentPadding = PaddingValues(horizontal = 8.dp),
-                    ) { Text("EDIT") }
-                    TextButton(
-                        onClick = { onRemovePlugin(slot) },
-                        contentPadding = PaddingValues(horizontal = 8.dp),
-                    ) { Text("✕") }
-                }
+                PluginSlotRow(
+                    slot = slot,
+                    name = name,
+                    onMoveUp = { onMovePluginUp(slot) },
+                    onOpenEditor = { onOpenEditor(slot) },
+                    onRemove = { onRemovePlugin(slot) },
+                )
             }
 
-            var expanded by remember { mutableStateOf(false) }
-            Box(modifier = Modifier.fillMaxWidth()) {
-                OutlinedButton(
-                    onClick = { expanded = true },
-                    enabled = state.availablePlugins.isNotEmpty(),
-                    modifier = Modifier.fillMaxWidth(),
-                ) { Text("+ ADD PLUGIN") }
-                DropdownMenu(
-                    expanded = expanded,
-                    onDismissRequest = { expanded = false },
-                    modifier = Modifier.heightIn(max = 400.dp),
-                ) {
-                    state.availablePlugins.forEachIndexed { index, name ->
-                        DropdownMenuItem(
-                            text = { Text(name) },
-                            onClick = {
-                                expanded = false
-                                onAddPlugin(index)
-                            },
-                        )
-                    }
-                }
-            }
+            AddPluginDropdownButton(
+                availablePlugins = state.availablePlugins,
+                modifier = Modifier.fillMaxWidth(),
+                onAddPlugin = onAddPlugin,
+            )
             if (Platform.isLinux) {
                 OutlinedButton(
                     onClick = { PluginFilePicker.pick()?.let(onAddPluginFromPath) },
@@ -642,6 +669,192 @@ private fun ChainsCard(
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PluginSlotRow(
+    slot: Int,
+    name: String,
+    onMoveUp: () -> Unit,
+    onOpenEditor: () -> Unit,
+    onRemove: () -> Unit,
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        Text(
+            "${slot + 1}.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.width(20.dp),
+        )
+        Text(
+            name.substringAfter(": "),
+            style = MaterialTheme.typography.bodyMedium,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier
+                .weight(1f)
+                .clickable(onClick = onOpenEditor),
+        )
+        TextButton(
+            onClick = onMoveUp,
+            enabled = slot > 0,
+            contentPadding = PaddingValues(horizontal = 8.dp),
+        ) { Text("↑") }
+        TextButton(
+            onClick = onOpenEditor,
+            contentPadding = PaddingValues(horizontal = 8.dp),
+        ) { Text("EDIT") }
+        TextButton(
+            onClick = onRemove,
+            contentPadding = PaddingValues(horizontal = 8.dp),
+        ) { Text("✕") }
+    }
+}
+
+@Composable
+private fun AddPluginDropdownButton(
+    availablePlugins: List<String>,
+    modifier: Modifier = Modifier,
+    label: String = "+ ADD PLUGIN",
+    onAddPlugin: (Int) -> Unit,
+) {
+    var expanded by remember { mutableStateOf(false) }
+    Box(modifier = modifier) {
+        OutlinedButton(
+            onClick = { expanded = true },
+            enabled = availablePlugins.isNotEmpty(),
+            modifier = Modifier.fillMaxWidth(),
+        ) { Text(label) }
+        DropdownMenu(
+            expanded = expanded,
+            onDismissRequest = { expanded = false },
+            modifier = Modifier.heightIn(max = 400.dp),
+        ) {
+            availablePlugins.forEachIndexed { index, name ->
+                DropdownMenuItem(
+                    text = { Text(name) },
+                    onClick = {
+                        expanded = false
+                        onAddPlugin(index)
+                    },
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun LoopFxCard(
+    state: TransportUiState,
+    onToggleEnabled: (Boolean) -> Unit,
+    onMix: (Float) -> Unit,
+    onAddPlugin: (Int) -> Unit,
+    onAddPluginFromPath: (String) -> Unit,
+    onRemovePlugin: (Int) -> Unit,
+    onMovePluginUp: (Int) -> Unit,
+    onOpenEditor: (Int) -> Unit,
+) {
+    StudioCard {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        "Loop-Effekte",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold,
+                    )
+                    Surface(
+                        shape = RoundedCornerShape(6.dp),
+                        color = MaterialTheme.colorScheme.primaryContainer,
+                    ) {
+                        Text(
+                            text = "POST-LOOP",
+                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.primary,
+                        )
+                    }
+                }
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = if (state.loopFxEnabled) "An" else "Aus",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Switch(
+                        checked = state.loopFxEnabled,
+                        onCheckedChange = onToggleEnabled,
+                    )
+                }
+            }
+
+            Text(
+                "Effekte nur auf den geloopten Track — Drums, Klick & Live-Signal bleiben sauber.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+
+            if (state.loopFxPlugins.isEmpty()) {
+                Text(
+                    "Kein Effekt aktiv — Loop läuft trocken.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            } else {
+                state.loopFxPlugins.forEachIndexed { slot, name ->
+                    PluginSlotRow(
+                        slot = slot,
+                        name = name,
+                        onMoveUp = { onMovePluginUp(slot) },
+                        onOpenEditor = { onOpenEditor(slot) },
+                        onRemove = { onRemovePlugin(slot) },
+                    )
+                }
+                GainSlider(
+                    label = "Effekt-Mix (Dry/Wet)",
+                    value = state.loopFxMix,
+                    enabled = state.loopFxEnabled,
+                    onValueChange = onMix,
+                    valueRange = 0f..1f,
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                AddPluginDropdownButton(
+                    availablePlugins = state.availablePlugins,
+                    modifier = Modifier.weight(1f),
+                    onAddPlugin = onAddPlugin,
+                )
+                if (Platform.isLinux) {
+                    OutlinedButton(
+                        onClick = { PluginFilePicker.pick()?.let(onAddPluginFromPath) },
+                    ) { Text("+ AUS DATEI…") }
                 }
             }
         }
@@ -670,20 +883,36 @@ private fun LoopIndicator(state: TransportUiState) {
 
     val timeText = when {
         rate <= 0 -> "—"
-        looper == LooperState.COUNT_IN && beatFrames > 0 ->
-            "Beat ${(state.positionFrames / beatFrames + 1).coerceIn(1, beats)} / $beats"
+        looper == LooperState.COUNT_IN && beatFrames > 0 -> {
+            val beat = (state.positionFrames / beatFrames + 1).coerceIn(1, beats)
+            if (state.countInBars > 1) {
+                val bar = (state.countInBar + 1).coerceIn(1, state.countInBars)
+                "Takt $bar/${state.countInBars} · Beat $beat / $beats"
+            } else {
+                "Beat $beat / $beats"
+            }
+        }
         looper == LooperState.RECORDING && autoLoopFrames > 0 ->
             "Bar ${(state.positionFrames / barFrames + 1).coerceIn(1, state.autoLoopBars)} / ${state.autoLoopBars}"
         looper == LooperState.RECORDING ->
             formatSeconds(state.positionFrames, rate)
+        (looper == LooperState.PLAYING || looper == LooperState.OVERDUBBING) &&
+            state.arrangementLength > 0 -> {
+            val step = state.currentArrangementStep.coerceIn(0, state.arrangementLength - 1)
+            val mask = state.arrangementStepMasks.getOrNull(step) ?: 0
+            val srcLabel = AudioEngine.formatStepMask(mask)
+            "Schritt ${step + 1}/${state.arrangementLength} ($srcLabel) · ${formatSeconds(state.positionFrames, rate)}"
+        }
         state.loopLengthFrames > 0 ->
             "${formatSeconds(state.positionFrames, rate)} / ${formatSeconds(state.loopLengthFrames, rate)}"
         else -> "—"
     }
 
     val progress = when {
-        looper == LooperState.COUNT_IN && barFrames > 0 ->
-            state.positionFrames.toFloat() / barFrames
+        looper == LooperState.COUNT_IN && barFrames > 0 -> {
+            val totalCountInFrames = (state.countInBars.coerceAtLeast(1) * barFrames).toFloat()
+            (state.countInBar * barFrames + state.positionFrames).toFloat() / totalCountInFrames
+        }
         looper == LooperState.RECORDING && autoLoopFrames > 0 ->
             state.positionFrames.toFloat() / autoLoopFrames
         looper == LooperState.RECORDING && state.maxLoopFrames > 0 ->
@@ -722,6 +951,7 @@ private fun LoopIndicator(state: TransportUiState) {
 @Composable
 private fun RecordButton(state: TransportUiState, onClick: () -> Unit) {
     val counting = state.looperState == LooperState.COUNT_IN
+    val multiCountIn = counting && state.countInBars > 1
     val oneShot = state.loopMode == LoopMode.ONE_SHOT
     val label = when (state.looperState) {
         LooperState.RECORDING -> "SET\nLOOP"
@@ -731,7 +961,13 @@ private fun RecordButton(state: TransportUiState, onClick: () -> Unit) {
         LooperState.COUNT_IN -> {
             val beatFrames = framesPerBeat(state.sampleRate, state.bpm)
             if (beatFrames > 0) {
-                "${(state.positionFrames / beatFrames + 1).coerceIn(1, state.beatsPerBar())}"
+                val beat = (state.positionFrames / beatFrames + 1).coerceIn(1, state.beatsPerBar())
+                if (multiCountIn) {
+                    val bar = (state.countInBar + 1).coerceIn(1, state.countInBars)
+                    "T$bar/${state.countInBars}\n$beat"
+                } else {
+                    "$beat"
+                }
             } else {
                 "…"
             }
@@ -752,7 +988,12 @@ private fun RecordButton(state: TransportUiState, onClick: () -> Unit) {
         Text(
             text = label,
             textAlign = TextAlign.Center,
-            fontSize = if (counting) 44.sp else 20.sp,
+            fontSize = when {
+                multiCountIn -> 24.sp
+                counting -> 44.sp
+                else -> 20.sp
+            },
+            lineHeight = if (multiCountIn) 28.sp else 24.sp,
             fontWeight = FontWeight.Bold,
         )
     }
@@ -765,6 +1006,7 @@ private fun RhythmCard(
     onOpenBpmKeys: () -> Unit,
     onMetronome: (Boolean) -> Unit,
     onCountIn: (Boolean) -> Unit,
+    onCountInBars: (Int) -> Unit,
     onDrums: (Boolean) -> Unit,
     onToggleMute: () -> Unit,
     onTimeSignature: (Int) -> Unit,
@@ -772,9 +1014,11 @@ private fun RhythmCard(
     onAutoLoop: (Boolean) -> Unit,
     onAutoLoopBars: (Int) -> Unit,
     onVolume: (Float) -> Unit,
+    onNumericFieldFocused: (Boolean) -> Unit,
 ) {
     val enabled = state.engineRunning
-    Card(modifier = Modifier.fillMaxWidth()) {
+    val focusManager = LocalFocusManager.current
+    StudioCard {
         Column(
             modifier = Modifier.padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -865,12 +1109,44 @@ private fun RhythmCard(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Text("Count-in (2 bars)", style = MaterialTheme.typography.bodyLarge)
-                Switch(
-                    checked = state.countInEnabled,
-                    onCheckedChange = onCountIn,
-                    enabled = enabled,
-                )
+                Text("Count-in", style = MaterialTheme.typography.bodyLarge)
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    var countInMenuOpen by remember { mutableStateOf(false) }
+                    Box {
+                        OutlinedButton(
+                            onClick = { countInMenuOpen = true },
+                            enabled = enabled,
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                        ) {
+                            Text("${state.countInBars} ${if (state.countInBars == 1) "Takt" else "Takte"} ▾")
+                        }
+                        DropdownMenu(
+                            expanded = countInMenuOpen,
+                            onDismissRequest = { countInMenuOpen = false },
+                        ) {
+                            (1..4).forEach { bars ->
+                                DropdownMenuItem(
+                                    text = { Text("$bars ${if (bars == 1) "Takt" else "Takte"}") },
+                                    onClick = {
+                                        countInMenuOpen = false
+                                        onCountInBars(bars)
+                                    },
+                                )
+                            }
+                        }
+                    }
+                    Switch(
+                        checked = state.countInEnabled,
+                        onCheckedChange = {
+                            focusManager.clearFocus()
+                            onCountIn(it)
+                        },
+                        enabled = enabled,
+                    )
+                }
             }
 
             Row(
@@ -946,30 +1222,120 @@ private fun RhythmCard(
                 Text("Auto-loop", style = MaterialTheme.typography.bodyLarge)
                 Switch(
                     checked = state.autoLoopEnabled,
-                    onCheckedChange = onAutoLoop,
+                    onCheckedChange = {
+                        focusManager.clearFocus()
+                        onAutoLoop(it)
+                    },
                     enabled = enabled,
                 )
             }
 
             if (state.autoLoopEnabled) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(
-                        "Bars",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.weight(1f),
-                    )
-                    AutoLoopBarChoices.forEach { bars ->
-                        FilterChip(
-                            selected = state.autoLoopBars == bars,
-                            onClick = { onAutoLoopBars(bars) },
-                            label = { Text("$bars") },
-                            enabled = enabled,
+                var barsField by remember {
+                    val init = state.autoLoopBars.toString()
+                    mutableStateOf(TextFieldValue(init, TextRange(init.length)))
+                }
+                LaunchedEffect(state.autoLoopBars) {
+                    if (barsField.text.toIntOrNull() != state.autoLoopBars) {
+                        val txt = state.autoLoopBars.toString()
+                        barsField = TextFieldValue(txt, TextRange(txt.length))
+                    }
+                }
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            "Takte (1–32)",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.weight(1f),
                         )
+                        OutlinedButton(
+                            onClick = {
+                                focusManager.clearFocus()
+                                onAutoLoopBars(state.autoLoopBars - 1)
+                            },
+                            enabled = enabled && state.autoLoopBars > 1,
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                        ) { Text("−") }
+                        OutlinedTextField(
+                            value = barsField,
+                            onValueChange = { next ->
+                                val digits = next.text.filter { it.isDigit() }.take(2)
+                                val selStart = next.selection.start.coerceIn(0, digits.length)
+                                val selEnd = next.selection.end.coerceIn(0, digits.length)
+                                barsField = next.copy(text = digits, selection = TextRange(selStart, selEnd))
+                                val parsed = digits.toIntOrNull()
+                                if (parsed != null && parsed in 1..AudioEngine.MAX_BARS) {
+                                    onAutoLoopBars(parsed)
+                                }
+                            },
+                            enabled = enabled,
+                            singleLine = true,
+                            modifier = Modifier
+                                .width(72.dp)
+                                .onPreviewKeyEvent { ev ->
+                                    if (ev.type == KeyEventType.KeyDown &&
+                                        (ev.key == Key.Enter || ev.key == Key.NumPadEnter || ev.key == Key.Escape)
+                                    ) {
+                                        if (ev.key == Key.Escape) {
+                                            val txt = state.autoLoopBars.toString()
+                                            barsField = TextFieldValue(txt, TextRange(txt.length))
+                                        } else {
+                                            val parsed = barsField.text.toIntOrNull()
+                                            if (parsed == null || parsed !in 1..AudioEngine.MAX_BARS) {
+                                                val txt = state.autoLoopBars.toString()
+                                                barsField = TextFieldValue(txt, TextRange(txt.length))
+                                            }
+                                        }
+                                        focusManager.clearFocus()
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                }
+                                .onFocusChanged { focus ->
+                                    onNumericFieldFocused(focus.isFocused)
+                                    if (focus.isFocused) {
+                                        barsField = barsField.copy(
+                                            selection = TextRange(0, barsField.text.length),
+                                        )
+                                    } else {
+                                        val parsed = barsField.text.toIntOrNull()
+                                        if (parsed == null || parsed !in 1..AudioEngine.MAX_BARS) {
+                                            val txt = state.autoLoopBars.toString()
+                                            barsField = TextFieldValue(txt, TextRange(txt.length))
+                                        }
+                                    }
+                                },
+                        )
+                        OutlinedButton(
+                            onClick = {
+                                focusManager.clearFocus()
+                                onAutoLoopBars(state.autoLoopBars + 1)
+                            },
+                            enabled = enabled && state.autoLoopBars < AudioEngine.MAX_BARS,
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                        ) { Text("+") }
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        AutoLoopBarChoices.forEach { bars ->
+                            FilterChip(
+                                selected = state.autoLoopBars == bars,
+                                onClick = {
+                                    focusManager.clearFocus()
+                                    onAutoLoopBars(bars)
+                                },
+                                label = { Text("$bars") },
+                                enabled = enabled,
+                            )
+                        }
                     }
                 }
             }

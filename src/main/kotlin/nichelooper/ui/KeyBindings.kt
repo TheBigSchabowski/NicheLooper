@@ -271,6 +271,16 @@ class ShortcutDispatcher(private val viewModel: TransportViewModel) {
     // auto-repeat and release must not also trigger the plain binding.
     private var swallowUntilRelease: Key? = null
 
+    private val numericEditingKeys = setOf(
+        Key.Zero, Key.One, Key.Two, Key.Three, Key.Four,
+        Key.Five, Key.Six, Key.Seven, Key.Eight, Key.Nine,
+        Key.NumPad0, Key.NumPad1, Key.NumPad2, Key.NumPad3, Key.NumPad4,
+        Key.NumPad5, Key.NumPad6, Key.NumPad7, Key.NumPad8, Key.NumPad9,
+        Key.Backspace, Key.Delete,
+        Key.DirectionLeft, Key.DirectionRight, Key.MoveHome, Key.MoveEnd,
+        Key.Tab, Key.Enter, Key.NumPadEnter, Key.Escape,
+    )
+
     fun onPreviewKeyEvent(event: KeyEvent): Boolean {
         val state = viewModel.uiState.value
 
@@ -297,6 +307,31 @@ class ShortcutDispatcher(private val viewModel: TransportViewModel) {
                 heldKeys.remove(event.key)
             }
             return false
+        }
+
+        // 2b. Numeric bar fields (Takte / Ablauf): let digits and editing keys pass
+        // through, while Spacebar and bound looper shortcuts clear focus and fire.
+        if (state.numericFieldFocused) {
+            if (KeyNames.isModifier(event.key) ||
+                event.isCtrlPressed || event.isAltPressed || event.isMetaPressed ||
+                event.key in numericEditingKeys
+            ) {
+                if (event.type == KeyEventType.KeyUp) {
+                    heldKeys.remove(event.key)
+                }
+                return false
+            }
+            val matchesBoundAction = state.keyBindings.actionFor(event.key) != null ||
+                (event.isShiftPressed && state.bpmKeys.bpmFor(event.key) != null)
+            if (!matchesBoundAction) {
+                if (event.type == KeyEventType.KeyUp) {
+                    heldKeys.remove(event.key)
+                }
+                return false
+            }
+            if (event.type == KeyEventType.KeyDown) {
+                viewModel.requestClearFocus()
+            }
         }
 
         // 3. If the user is currently assigning a key in the Tasten dialog:

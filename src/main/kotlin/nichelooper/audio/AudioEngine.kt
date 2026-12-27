@@ -14,6 +14,11 @@ import java.nio.file.Files
  */
 object AudioEngine {
 
+    const val MAX_BARS = 32
+    const val MAX_ARRANGEMENT_STEPS = 32
+    const val EMPTY_STEP = -1
+    const val LOOP_FX_CHAIN = 3
+
     init {
         loadNativeLibrary()
         installShutdownHook()
@@ -82,6 +87,7 @@ object AudioEngine {
 
     val looperState: LooperState get() = LooperState.fromNative(nativeGetState())
     val positionFrames: Int get() = nativeGetPositionFrames()
+    val countInBar: Int get() = nativeGetCountInBar()
     val loopLengthFrames: Int get() = nativeGetLoopLengthFrames()
     val maxLoopFrames: Int get() = nativeGetMaxLoopFrames()
     val sampleRate: Int get() = nativeGetSampleRate()
@@ -155,6 +161,7 @@ object AudioEngine {
 
     fun setRhythmVolume(volume: Float) = nativeSetRhythmVolume(volume)
     fun setCountIn(enabled: Boolean) = nativeSetCountIn(enabled)
+    fun setCountInBars(bars: Int) = nativeSetCountInBars(bars)
 
     /** Playback volume of the loop track (recording stays full-scale). */
     fun setLoopVolume(volume: Float) = nativeSetLoopVolume(volume)
@@ -177,6 +184,44 @@ object AudioEngine {
 
     /** Recording auto-closes after this many bars; 0 disables auto-loop. */
     fun setAutoLoopBars(bars: Int) = nativeSetAutoLoopBars(bars)
+
+    // ---- Bar arrangement sequencer ----
+
+    val recordedBars: Int get() = nativeGetRecordedBars()
+    val barLengthFrames: Int get() = nativeGetBarLengthFrames()
+    val arrangementLength: Int get() = nativeGetArrangementLength()
+    val currentArrangementStep: Int get() = nativeGetCurrentArrangementStep()
+    val currentBarFrame: Int get() = nativeGetCurrentBarFrame()
+
+    fun arrangementSteps(): List<Int> = nativeGetArrangementSteps().toList()
+    fun arrangementStepMasks(): List<Int> = nativeGetArrangementStepMasks().toList()
+    fun barLevels(): List<Float> = nativeGetBarLevels().toList()
+    fun setArrangementStep(step: Int, sourceBar: Int) = nativeSetArrangementStep(step, sourceBar)
+    fun setArrangementStepMask(step: Int, mask: Int) = nativeSetArrangementStepMask(step, mask)
+    fun toggleArrangementStepBar(step: Int, barIndex: Int) =
+        nativeToggleArrangementStepBar(step, barIndex)
+    fun setArrangementStepBar(step: Int, barIndex: Int, enabled: Boolean) =
+        nativeSetArrangementStepBar(step, barIndex, enabled)
+    fun setArrangementLength(len: Int) = nativeSetArrangementLength(len)
+    fun moveArrangementStep(from: Int, to: Int) = nativeMoveArrangementStep(from, to)
+    fun duplicateArrangementStep(step: Int) = nativeDuplicateArrangementStep(step)
+    fun removeArrangementStep(step: Int) = nativeRemoveArrangementStep(step)
+    fun resetArrangement() = nativeResetArrangement()
+
+    fun isBarActive(mask: Int, barIndex: Int): Boolean =
+        barIndex in 0 until MAX_BARS && ((mask ushr barIndex) and 1) != 0
+
+    fun activeBarsInMask(mask: Int): List<Int> =
+        (0 until MAX_BARS).filter { ((mask ushr it) and 1) != 0 }
+
+    fun formatStepMask(mask: Int): String {
+        val bars = activeBarsInMask(mask)
+        return when {
+            bars.isEmpty() -> "Pause"
+            bars.size <= 3 -> bars.joinToString("+") { "T${it + 1}" }
+            else -> "T${bars[0] + 1}+T${bars[1] + 1}… (${bars.size})"
+        }
+    }
 
     /**
      * Stages real drum one-shots (mono float at [sourceRate]) for the drum
@@ -217,6 +262,9 @@ object AudioEngine {
 
     fun setActiveChain(index: Int) = nativeSetActiveChain(index)
     val activeChain: Int get() = nativeGetActiveChain()
+
+    fun setLoopFxEnabled(enabled: Boolean) = nativeSetLoopFxEnabled(enabled)
+    fun setLoopFxMix(mix: Float) = nativeSetLoopFxMix(mix)
 
     /** Render/error counters per plugin — ground truth for chain debugging. */
     val chainDebugReport: String get() = nativeGetChainDebugReport()
@@ -266,12 +314,31 @@ object AudioEngine {
     private external fun nativeGetGrooveTimeSignatures(): IntArray
     private external fun nativeSetRhythmVolume(volume: Float)
     private external fun nativeSetCountIn(enabled: Boolean)
+    private external fun nativeSetCountInBars(bars: Int)
+    private external fun nativeGetCountInBar(): Int
     private external fun nativeSetLoopVolume(volume: Float)
     private external fun nativeSetPostCloseFold(enabled: Boolean)
     private external fun nativePrepareDrumFilter(): Boolean
     private external fun nativeSetDrumFilter(enabled: Boolean)
     private external fun nativeIsDrumFilterReady(): Boolean
     private external fun nativeSetAutoLoopBars(bars: Int)
+    private external fun nativeGetRecordedBars(): Int
+    private external fun nativeGetBarLengthFrames(): Int
+    private external fun nativeGetArrangementLength(): Int
+    private external fun nativeGetCurrentArrangementStep(): Int
+    private external fun nativeGetCurrentBarFrame(): Int
+    private external fun nativeGetArrangementSteps(): IntArray
+    private external fun nativeGetArrangementStepMasks(): IntArray
+    private external fun nativeGetBarLevels(): FloatArray
+    private external fun nativeSetArrangementStep(step: Int, sourceBar: Int)
+    private external fun nativeSetArrangementStepMask(step: Int, mask: Int)
+    private external fun nativeToggleArrangementStepBar(step: Int, barIndex: Int)
+    private external fun nativeSetArrangementStepBar(step: Int, barIndex: Int, enabled: Boolean)
+    private external fun nativeSetArrangementLength(len: Int)
+    private external fun nativeMoveArrangementStep(from: Int, to: Int)
+    private external fun nativeDuplicateArrangementStep(step: Int)
+    private external fun nativeRemoveArrangementStep(step: Int)
+    private external fun nativeResetArrangement()
     private external fun nativeSetDrumSamples(
         kick: FloatArray,
         snare: FloatArray,
@@ -287,6 +354,8 @@ object AudioEngine {
     private external fun nativeOpenPluginEditor(chain: Int, slot: Int)
     private external fun nativeSetActiveChain(index: Int)
     private external fun nativeGetActiveChain(): Int
+    private external fun nativeSetLoopFxEnabled(enabled: Boolean)
+    private external fun nativeSetLoopFxMix(mix: Float)
     private external fun nativeGetChainDebugReport(): String
     private external fun nativeSaveBank(): ByteArray
     private external fun nativeLoadBank(data: ByteArray): Boolean

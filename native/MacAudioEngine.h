@@ -2,6 +2,7 @@
 
 #include "miniaudio.h"
 
+#include <algorithm>
 #include <atomic>
 #include <memory>
 #include <mutex>
@@ -25,7 +26,7 @@
  */
 class MacAudioEngine {
 public:
-    static constexpr int32_t kMaxLoopSeconds = 120;
+    static constexpr int32_t kMaxLoopSeconds = 240;
 
     // The engine is a static global in the JNI bridge: without this, process
     // exit destroys the members (mutexes, buffers) while the CoreAudio IO
@@ -100,6 +101,10 @@ public:
     void setMonitorEnabled(bool enabled) { mMonitorEnabled.store(enabled, std::memory_order_relaxed); }
     void setInputGain(float gain) { mInputGain.store(gain, std::memory_order_relaxed); }
     void setOutputGain(float gain) { mOutputGain.store(gain, std::memory_order_relaxed); }
+    void setLoopFxEnabled(bool enabled) { mLoopFxEnabled.store(enabled, std::memory_order_relaxed); }
+    void setLoopFxMix(float mix) {
+        mLoopFxMix.store(std::clamp(mix, 0.0f, 1.0f), std::memory_order_relaxed);
+    }
 
     int32_t sampleRate() const { return mSampleRate; }
     int32_t framesPerBurst() const { return mFramesPerBurst; }
@@ -143,6 +148,8 @@ private:
     // Pre-allocated conversion buffers (sized in start()).
     std::vector<float> mMonoIn;
     std::vector<float> mMonoOut;
+    std::vector<float> mMonoRhythm;
+    std::vector<float> mMonoLoopWet;
     int32_t mMaxBlockFrames = 0;
 
     int32_t mSampleRate = 0;
@@ -155,6 +162,8 @@ private:
     std::atomic<bool> mMonitorEnabled{true};
     std::atomic<float> mInputGain{1.0f};
     std::atomic<float> mOutputGain{1.0f};
+    std::atomic<bool> mLoopFxEnabled{true};
+    std::atomic<float> mLoopFxMix{1.0f};
     std::atomic<float> mInputPeak{0.0f};
     std::atomic<float> mFxPeak{0.0f};
     std::atomic<float> mOutputPeak{0.0f};
