@@ -17,6 +17,7 @@ import kotlinx.coroutines.launch
 import nichelooper.audio.AudioEngine
 import nichelooper.audio.ChainPresets
 import nichelooper.audio.DrumKitLoader
+import nichelooper.audio.LatencyStore
 import nichelooper.audio.LoopLibrary
 import nichelooper.audio.LoopSaver
 import nichelooper.audio.LooperCommand
@@ -73,6 +74,10 @@ data class TransportUiState(
     val rhythmVolume: Float = 1f,
     val loopVolume: Float = 1f,
     val loopMuted: Boolean = false,
+    val canUndo: Boolean = false,
+    val undone: Boolean = false,
+    val latencies: Map<String, Int> = emptyMap(),  // ms per output device
+    val phoneStatus: String? = null,     // set while phones are the output
     val autoLoopEnabled: Boolean = false,
     val autoLoopBars: Int = 4,           // 1..32
     val recordedBars: Int = 0,
@@ -107,7 +112,9 @@ data class TransportUiState(
     val bpmKeyDraft: Key? = null,        // key picked in the BPM-Tasten dialog, not yet saved
     val theme: ThemeSettings = ThemeSettings(),
     val themeDialogOpen: Boolean = false,
-)
+) {
+    val latencyMs: Int get() = latencies[selectedOutput] ?: 0
+}
 
 /**
  * Desktop counterpart of the Android TransportViewModel. Devices are chosen
@@ -159,7 +166,10 @@ class TransportViewModel {
             val loaded = KeyBindingsStore.load()
             val bpmKeys = BpmKeysStore.load()
             val theme = ThemeStore.load()
-            _uiState.update { it.copy(keyBindings = loaded, bpmKeys = bpmKeys, theme = theme) }
+            val latencies = LatencyStore.load()
+            _uiState.update {
+                it.copy(keyBindings = loaded, bpmKeys = bpmKeys, theme = theme, latencies = latencies)
+            }
         }
 
         // Poll the engine for playhead/state; also catches disconnects
@@ -201,6 +211,9 @@ class TransportViewModel {
                             looperState = current,
                             // A new take, Clear or Load drops the filtered version.
                             drumFilterReady = it.drumFilterReady && AudioEngine.isDrumFilterReady,
+                            canUndo = AudioEngine.canUndo,
+                            undone = AudioEngine.isUndone,
+                            phoneStatus = AudioEngine.phoneStatus,
                             positionFrames = AudioEngine.positionFrames,
                             countInBar = AudioEngine.countInBar,
                             loopLengthFrames = AudioEngine.loopLengthFrames,
@@ -274,6 +287,7 @@ class TransportViewModel {
                     // Re-apply UI-side settings to the fresh engine.
                     val s = _uiState.value
                     applyLoopMode(s)
+                    AudioEngine.setLatencyMs(s.latencyMs.toFloat())
                     AudioEngine.setInputGain(s.inputGain)
                     AudioEngine.setOutputGain(s.outputGain)
                     AudioEngine.setBpm(s.bpm)
@@ -294,6 +308,8 @@ class TransportViewModel {
                         it.copy(
                             engineRunning = true,
                             drumFilterReady = false,
+                            canUndo = false,
+                            undone = false,
                             looperState = LooperState.EMPTY,
                             positionFrames = 0,
                             countInBar = 0,
@@ -338,6 +354,9 @@ class TransportViewModel {
                 it.copy(
                     engineRunning = false,
                     drumFilterReady = false,
+                    canUndo = false,
+                    undone = false,
+                    phoneStatus = null,
                     looperState = LooperState.EMPTY,
                     positionFrames = 0,
                     countInBar = 0,
@@ -612,7 +631,20 @@ class TransportViewModel {
     fun record() = AudioEngine.sendCommand(LooperCommand.RECORD)
     fun play() = AudioEngine.sendCommand(LooperCommand.PLAY)
     fun toggleOverdub() = AudioEngine.sendCommand(LooperCommand.OVERDUB)
+    fun undo() = AudioEngine.sendCommand(LooperCommand.UNDO)
     fun stopLoop() = AudioEngine.sendCommand(LooperCommand.STOP)
+
+    fun setLatencyMs(ms: Int) {
+        val output = _uiState.value.selectedOutput ?: return
+        if (_uiState.value.engineRunning) AudioEngine.setLatencyMs(ms.toFloat())
+        _uiState.update { it.copy(latencies = it.latencies + (output to ms)) }
+    }
+
+    fun saveLatencies() {
+        val latencies = _uiState.value.latencies
+        scope.launch(Dispatchers.IO) { LatencyStore.save(latencies) }
+    }
+
     fun clear() {
         AudioEngine.sendCommand(LooperCommand.CLEAR)
         _uiState.update { it.copy(saveMessage = null) }
@@ -823,6 +855,7 @@ class TransportViewModel {
             KeyAction.STOP -> if (s.engineRunning) stopLoop()
             KeyAction.PLAY_STOP -> playOrStop()
             KeyAction.OVERDUB -> if (s.engineRunning && s.loopLengthFrames > 0) toggleOverdub()
+            KeyAction.UNDO -> if (s.engineRunning && s.canUndo) undo()
             KeyAction.CLEAR -> if (s.engineRunning) clear()
             KeyAction.SAVE_LOOP -> saveLoop()
             KeyAction.CHAIN_1 -> setActiveChain(0)

@@ -21,4 +21,5 @@ enum class LooperCommand(val nativeValue: Int) {
     OVERDUB(3),
     STOP(4),
     CLEAR(5),
+    UNDO(7),   // takes the last overdub out, or puts it back
 }

@@ -19,7 +19,8 @@ enum class LooperState : int32_t {
 };
 
 // Mirrored in Kotlin: audio/LooperState.kt (LooperCommand).
-// Load is internal-only (issued by loadLoop(), not by the UI).
+// Load is internal-only (issued by loadLoop(), not by the UI). Undo needs
+// setUndoEnabled(true) before prepare().
 enum class LooperCommand : int32_t {
     None = 0,
     Record = 1,
@@ -28,6 +29,7 @@ enum class LooperCommand : int32_t {
     Stop = 4,
     Clear = 5,
     Load = 6,
+    Undo = 7,
 };
 
 /**
@@ -54,6 +56,13 @@ enum class LooperCommand : int32_t {
  * the repeat. Input keeps being folded onto the loop start for half a bar
  * after the close so that material survives the seam, mirroring the
  * overhang fold of a close command that arrives after the line.
+ *
+ * Latency compensation (setLatencyFrames, off by default): with a slow output
+ * such as a Bluetooth speaker the player hears — and plays along to — what the
+ * engine rendered L frames ago. The engine clock is the output side; every
+ * input frame is written to the position that was rendered L frames earlier. A
+ * take without a running clock is recorded as played, and its playback starts
+ * L frames in, so the first repeat is heard in time instead of L late.
  *
  * Threading model:
  *  - prepare() is called from an app thread while the streams are stopped.
@@ -83,6 +92,19 @@ public:
     void prepare(int32_t sampleRate, int32_t maxLoopSeconds, bool enableDrumGate = true);
 
     void sendCommand(LooperCommand command);
+
+    // Any thread. Round trip in frames: rendering a sample -> hearing it, plus
+    // playing a note -> its sample arriving in process(). At most one second.
+    // Taken over between takes, never in the middle of one.
+    void setLatencyFrames(int32_t frames) {
+        mLatencyWanted.store(frames, std::memory_order_relaxed);
+    }
+
+    // App thread, before prepare(). One level of undo/redo for the last overdub
+    // (LooperCommand::Undo toggles).
+    void setUndoEnabled(bool enabled) { mUndoWanted = enabled; }
+    bool canUndo() const { return mSharedCanUndo.load(std::memory_order_relaxed); }
+    bool isUndone() const { return mSharedUndone.load(std::memory_order_relaxed); }
 
     // Audio thread only. input/output are mono, numFrames samples each.
     // When rhythmOut is null, output receives loop playback plus click/drums.
@@ -190,11 +212,30 @@ private:
     void finalizeLoopQuantized(const RhythmParams& rp);
     void initBarsAndArrangement(int32_t framesPerBar, int32_t initialOffsetFrames = 0);
     void clearBarsAndArrangement();
+    void beginTake(int32_t position);
+    void beginTail(int32_t written, int32_t length);
+    int32_t routeInput(int32_t position);
+    void beginOverdubLayer();
+    void toggleUndo();
+    void resetUndo();
+    void overdub(int32_t pos, float in, bool cleanReady);
+    void fadeInPlayback(float from);
+    // Loop sample with an undone overdub taken out.
+    float loopSample(int32_t pos) const {
+        return (!mUndoTag.empty() && mLayerUndone[mUndoTag[pos]] != 0) ? mUndoBuffer[pos]
+                                                                      : mBuffer[pos];
+    }
+    // The same for the drum-filtered version.
+    float cleanSample(int32_t pos) const {
+        return (!mCleanUndoBuffer.empty() && mLayerUndone[mUndoTag[pos]] != 0)
+                ? mCleanUndoBuffer[pos]
+                : mCleanBuffer[pos];
+    }
     // Loop sample at pos as heard: original, filtered, or the crossfade between.
     float playbackSample(int32_t pos) const {
-        const float original = mBuffer[pos];
+        const float original = loopSample(pos);
         return (mCleanMixNow > 0.0f && !mCleanBuffer.empty())
-                ? original + (mCleanBuffer[pos] - original) * mCleanMixNow
+                ? original + (cleanSample(pos) - original) * mCleanMixNow
                 : original;
     }
     void setState(LooperState state) {
@@ -237,6 +278,24 @@ private:
     int32_t mJumpFadeTotal = 1;      // audio thread only
     int8_t mPrevPlayedBar = kEmptyStep; // audio thread only
 
+    // Latency compensation, audio thread only. mRoute is a ring of the loop
+    // positions rendered most recently (-1 = none): the input arriving now
+    // belongs to the entry mLatency frames back.
+    std::vector<int32_t> mRoute;
+    int32_t mRoutePos = 0;
+    int32_t mLatency = 0;
+    int32_t mTailRemaining = 0;      // end of a closed take still arriving
+
+    // Undo, audio thread only. mUndoTag says which overdub layer touched a
+    // sample last, mUndoBuffer holds its value from before that layer.
+    bool mUndoWanted = false;
+    std::vector<float> mUndoBuffer;
+    std::vector<float> mCleanUndoBuffer;  // the same for mCleanBuffer
+    std::vector<uint16_t> mUndoTag;
+    std::vector<uint8_t> mLayerUndone;
+    int32_t mLayer = 0;              // newest layer, 0 = none
+    bool mLayerValid = false;        // the newest layer belongs to this loop
+
     RhythmSection mRhythm;
 
     std::atomic<int32_t> mCommand{static_cast<int32_t>(LooperCommand::None)};
@@ -253,6 +312,9 @@ private:
     std::atomic<int32_t> mTake{0};   // counts takes, so prepareDrumFilter() notices a new one
     std::atomic<bool> mCleanReady{false};
     std::atomic<bool> mDrumFilterOn{true};
+    std::atomic<int32_t> mLatencyWanted{0};
+    std::atomic<bool> mSharedCanUndo{false};
+    std::atomic<bool> mSharedUndone{false};
 
     std::array<std::atomic<uint32_t>, kMaxArrangementSteps> mArrangement{};
     std::atomic<int32_t> mArrangementLen{0};

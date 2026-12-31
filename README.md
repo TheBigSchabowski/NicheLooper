@@ -179,14 +179,22 @@ Amp-Sound auf; Umschalten ändert nur den Live-Sound, nie fertige Loops.
   Fenster öffnen, Signal verarbeiten, entfernen, Presets speichern und laden.
   Nicht getestet sind kommerzielle Plugins (NAM, TONEX, Neural DSP …) und die
   Tastatureingabe in Plugin-Fenstern.
+- **Latenzausgleich:** Über eine Bluetooth-Box hörst du alles später. Den Regler unter „Output“ auf diese
+  Verzögerung stellen, dann sitzen Overdubs trotzdem im Takt. Der Wert wird pro Ausgang gemerkt und gilt ab der
+  nächsten Aufnahme.
+- **Handy als Lautsprecher (nur Mac):** Als Output **Handy-Lautsprecher (WLAN)** wählen und auf einem oder mehreren
+  Android-Handys die App aus [PhoneSpeakers](https://github.com/TheBigSchabowski/PhoneSpeakers) öffnen. Die
+  Verzögerung wird gemessen und von selbst ausgeglichen. Der Ton geht **unverschlüsselt** durchs lokale Netz, also nur
+  im eigenen WLAN benutzen.
 - **Tastenbelegung („Tasten“):** Über den Button **Tasten** oben rechts lassen sich
-  alle 20 Tastenkürzel frei konfigurieren (inkl. USB-/Bluetooth-Fußschalter) und
+  alle 21 Tastenkürzel frei konfigurieren (inkl. USB-/Bluetooth-Fußschalter) und
   dauerhaft speichern:
   - **`Leertaste`** — **Stop / Record** (startet Aufnahme bei leerem/gestopptem Loop, stoppt Wiedergabe/Aufnahme bei laufendem Loop)
   - **`R`** — Record / Set Loop / Re-Rec
   - **`X`** — Stop
   - **`P`** — Play / Stop
   - **`O`** — Overdub
+  - **`Z`** — Undo / Redo (nimmt das letzte Overdub weg oder holt es zurück; auch Knopf **UNDO** neben OVERDUB)
   - **`C`** — Clear
   - **`U`** — Loop speichern
   - **`A` / `S` / `D`** — Plugin-Chain 1 / 2 / 3

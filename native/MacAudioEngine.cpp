@@ -1,6 +1,10 @@
 #include "MacAudioEngine.h"
 
+#include <CoreAudio/CoreAudio.h>
+#include <mach/mach_time.h>
+
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 
 namespace {
@@ -9,6 +13,24 @@ namespace {
 // buffer even when capture and playback sit on different devices.
 constexpr int32_t kPeriodFrames = 256;
 constexpr int32_t kMaxBlockFrames = 8192;
+// Capture only, there is no second device to keep in step.
+constexpr int32_t kPhonesPeriodFrames = 128;
+constexpr const char* kPhonesName = "Handy-Lautsprecher (WLAN)";
+
+double hostSeconds() {
+    static const double scale = [] {
+        mach_timebase_info_data_t info;
+        mach_timebase_info(&info);
+        return 1e-9 * info.numer / info.denom;
+    }();
+    return static_cast<double>(mach_absolute_time()) * scale;
+}
+
+UInt32 inputProperty(AudioObjectID object, AudioObjectPropertySelector selector) {
+    const AudioObjectPropertyAddress address{selector, kAudioObjectPropertyScopeInput, 0};
+    UInt32 value = 0, size = sizeof value;
+    return AudioObjectGetPropertyData(object, &address, 0, nullptr, &size, &value) == noErr ? value : 0;
+}
 }  // namespace
 
 bool MacAudioEngine::ensureContextLocked() {
@@ -60,6 +82,7 @@ bool MacAudioEngine::refreshDevices() {
             mDefaultOutput = static_cast<int32_t>(i);
         }
     }
+    mOutputNames.emplace_back(kPhonesName);  // no id: start() tells it by the index
     return true;
 }
 
@@ -101,9 +124,10 @@ bool MacAudioEngine::start(int32_t inputIndex, int32_t outputIndex) {
         outputId = &mOutputIds[static_cast<size_t>(outputIndex)];
     }
 
-    ma_device_config config = ma_device_config_init(ma_device_type_duplex);
+    const bool phones = outputIndex >= 0 && outputIndex == static_cast<int32_t>(mOutputIds.size());
+    ma_device_config config = ma_device_config_init(phones ? ma_device_type_capture : ma_device_type_duplex);
     config.sampleRate = 0;  // native rate of the playback device
-    config.periodSizeInFrames = kPeriodFrames;
+    config.periodSizeInFrames = phones ? kPhonesPeriodFrames : kPeriodFrames;
     config.performanceProfile = ma_performance_profile_low_latency;
     config.capture.pDeviceID = inputId;
     config.capture.format = ma_format_f32;
@@ -127,9 +151,25 @@ bool MacAudioEngine::start(int32_t inputIndex, int32_t outputIndex) {
 
     mSampleRate = static_cast<int32_t>(mDevice->sampleRate);
     mInputChannels = static_cast<int32_t>(mDevice->capture.channels);
-    mOutputChannels = static_cast<int32_t>(mDevice->playback.channels);
-    mFramesPerBurst = static_cast<int32_t>(mDevice->playback.internalPeriodSizeInFrames);
+    mOutputChannels = phones ? 0 : static_cast<int32_t>(mDevice->playback.channels);
+    mFramesPerBurst = static_cast<int32_t>(phones ? mDevice->capture.internalPeriodSizeInFrames
+                                                  : mDevice->playback.internalPeriodSizeInFrames);
+    if (phones) {
+        const AudioObjectID input = mDevice->coreaudio.deviceObjectIDCapture;
+        mInputLatency = static_cast<double>(inputProperty(input, kAudioDevicePropertyLatency) +
+                                            inputProperty(input, kAudioDevicePropertySafetyOffset)) / mSampleRate;
+        mPhoneFrame = 0;
+        mPhoneClock = 0.0;
+        if (!mPhones.start(mSampleRate)) {
+            std::fprintf(stderr, "NicheLooper: UDP port %d is busy\n", net::kPort);
+            ma_device_uninit(mDevice.get());
+            mDevice.reset();
+            return false;
+        }
+        mPhonesActive.store(true, std::memory_order_release);
+    }
 
+    mLooper.setUndoEnabled(true);
     mLooper.prepare(mSampleRate, kMaxLoopSeconds);
     mPlugins.prepare(mSampleRate, kMaxBlockFrames);
 
@@ -143,6 +183,8 @@ bool MacAudioEngine::start(int32_t inputIndex, int32_t outputIndex) {
         std::fprintf(stderr, "NicheLooper: failed to start duplex device\n");
         ma_device_uninit(mDevice.get());
         mDevice.reset();
+        mPhonesActive.store(false);
+        mPhones.stop();
         return false;
     }
 
@@ -165,6 +207,9 @@ void MacAudioEngine::stopLocked() {
         ma_device_uninit(mDevice.get());
         mDevice.reset();
     }
+    // The callback has finished for good, nobody writes to the phones any more.
+    mPhonesActive.store(false);
+    mPhones.stop();
 }
 
 void MacAudioEngine::dataTrampoline(ma_device* device, void* output,
@@ -284,8 +329,32 @@ void MacAudioEngine::processChunk(float* output, const float* input, int32_t num
         for (int32_t c = 0; c < mOutputChannels; ++c) {
             frame[c] = sample;
         }
+        mMonoOut[static_cast<size_t>(i)] = sample;
+    }
+    if (mPhonesActive.load(std::memory_order_acquire)) {
+        sendToPhones(numFrames);
     }
     if (outPeak > mOutputPeak.load(std::memory_order_relaxed)) {
         mOutputPeak.store(outPeak, std::memory_order_relaxed);
+    }
+}
+
+void MacAudioEngine::sendToPhones(int32_t numFrames) {
+    // miniaudio does not pass on when a block was captured. The callback comes right
+    // after its last frame, give or take some jitter that a slow average takes out.
+    const double measured = hostSeconds() - static_cast<double>(numFrames) / mSampleRate;
+    const double error = measured - mPhoneClock;
+    if (mPhoneFrame == 0 || std::fabs(error) > 0.02) {
+        mPhoneClock = measured;
+    } else {
+        mPhoneClock += error * 0.01;
+    }
+    mPhones.write(mMonoOut.data(), mMonoOut.data(), numFrames, mPhoneFrame, mPhoneClock);
+    mPhoneFrame += numFrames;
+    mPhoneClock += static_cast<double>(numFrames) / mSampleRate;
+
+    const double delay = mPhones.delaySeconds();
+    if (delay > 0.0) {
+        mLooper.setLatencyFrames(static_cast<int32_t>(std::lround((delay + mInputLatency) * mSampleRate)));
     }
 }

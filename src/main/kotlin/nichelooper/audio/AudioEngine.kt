@@ -112,6 +112,19 @@ object AudioEngine {
      */
     fun loadLoop(samples: FloatArray): Boolean = nativeLoadLoop(samples)
 
+    /** There is an overdub that UNDO can take out or put back. */
+    val canUndo: Boolean get() = nativeCanUndo()
+    val isUndone: Boolean get() = nativeIsUndone()
+
+    /**
+     * How late the output is heard; overdubs are moved back by that much. Ignored for
+     * phones on the Wi-Fi, their delay is measured. Applies from the next take on.
+     */
+    fun setLatencyMs(ms: Float) = nativeSetLatencyMs(ms)
+
+    /** Which phones are playing, or null when phones are not the output. */
+    val phoneStatus: String? get() = nativePhoneStatus()
+
     /** Peak |sample| since the last call (reading resets the meter). */
     fun readInputPeak(): Float = nativeReadInputPeak()
 
@@ -359,4 +372,8 @@ object AudioEngine {
     private external fun nativeGetChainDebugReport(): String
     private external fun nativeSaveBank(): ByteArray
     private external fun nativeLoadBank(data: ByteArray): Boolean
+    private external fun nativeCanUndo(): Boolean
+    private external fun nativeIsUndone(): Boolean
+    private external fun nativeSetLatencyMs(ms: Float)
+    private external fun nativePhoneStatus(): String?
 }

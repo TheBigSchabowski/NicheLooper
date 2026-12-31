@@ -71,6 +71,7 @@ import nichelooper.audio.AudioEngine
 import nichelooper.audio.LooperState
 import nichelooper.audio.SavedLoop
 import nichelooper.platform.Platform
+import kotlin.math.roundToInt
 
 private val RecordRed = Color(0xFFE53935)
 private val OverdubOrange = Color(0xFFFB8C00)
@@ -164,6 +165,8 @@ fun TransportScreen(viewModel: TransportViewModel) {
             state = state,
             onSelectInput = viewModel::selectInputDevice,
             onSelectOutput = viewModel::selectOutputDevice,
+            onLatency = viewModel::setLatencyMs,
+            onLatencyDone = viewModel::saveLatencies,
             onStart = viewModel::startEngine,
             onStop = viewModel::stopEngineByUser,
         )
@@ -253,6 +256,13 @@ fun TransportScreen(viewModel: TransportViewModel) {
                     },
                 ),
             ) { Text("OVERDUB") }
+
+            // Takes the last overdub out of the loop, or puts it back.
+            val undoKey = state.keyBindings.shortLabelFor(KeyAction.UNDO)
+            OutlinedButton(
+                onClick = viewModel::undo,
+                enabled = enabled && state.canUndo,
+            ) { Text((if (state.undone) "REDO" else "UNDO") + (undoKey?.let { " ($it)" } ?: "")) }
 
             // Silences the loop; it keeps running underneath, so unmuting lands in time.
             val loopMuteKey = state.keyBindings.shortLabelFor(KeyAction.LOOP_MUTE)
@@ -476,6 +486,8 @@ private fun DeviceCard(
     state: TransportUiState,
     onSelectInput: (String) -> Unit,
     onSelectOutput: (String) -> Unit,
+    onLatency: (Int) -> Unit,
+    onLatencyDone: () -> Unit,
     onStart: () -> Unit,
     onStop: () -> Unit,
 ) {
@@ -525,6 +537,39 @@ private fun DeviceCard(
                 selected = state.selectedOutput,
                 onSelect = onSelectOutput,
             )
+            val phoneStatus = state.phoneStatus
+            if (phoneStatus != null) {
+                Text(
+                    phoneStatus,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            } else {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text("Latenzausgleich", style = MaterialTheme.typography.bodyMedium)
+                    Slider(
+                        value = state.latencyMs.toFloat(),
+                        onValueChange = { onLatency((it / 5f).roundToInt() * 5) },
+                        onValueChangeFinished = onLatencyDone,
+                        valueRange = 0f..400f,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Text(
+                        "${state.latencyMs} ms",
+                        style = MaterialTheme.typography.bodyMedium,
+                        textAlign = TextAlign.End,
+                        modifier = Modifier.width(56.dp),
+                    )
+                }
+                Text(
+                    "Für Bluetooth-Boxen: so viel später hörst du den Ton. Overdubs rücken um diesen Wert nach vorn.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
 
             if (state.engineRunning) {
                 OutlinedButton(

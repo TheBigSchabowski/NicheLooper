@@ -28,6 +28,7 @@ enum class KeyAction(
     STOP("stop", "Stop", "Stoppt Wiedergabe, Aufnahme oder Count-in", Key.X),
     PLAY_STOP("play_stop", "Play / Stop", "Wechselt zwischen Play und Stop", Key.P),
     OVERDUB("overdub", "Overdub", "Schaltet Overdub an oder aus", Key.O),
+    UNDO("undo", "Undo / Redo", "Nimmt das letzte Overdub weg oder holt es zurück", Key.Z),
     CLEAR("clear", "Clear", "Löscht den aktuellen Loop", Key.C),
     SAVE_LOOP("save_loop", "Loop speichern", "Speichert den Loop als WAV-Datei", Key.U),
     CHAIN_1("chain_1", "Plugin-Chain 1", "Wechselt live auf Effektkette 1", Key.A),

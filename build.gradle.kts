@@ -73,6 +73,7 @@ if (onMac) {
             "DrumGate.cpp",
             "RhythmSection.cpp",
             "MacAudioEngine.cpp",
+            "NetSpeakers.cpp",
             "AuPluginChain.mm",
             "miniaudio_impl.cpp",
             "jni_bridge.cpp",
@@ -258,6 +259,8 @@ compose.desktop {
                     extraKeysRawXml = """
                         <key>NSMicrophoneUsageDescription</key>
                         <string>NicheLooper nimmt Audio von deinem Audio-Interface auf.</string>
+                        <key>NSLocalNetworkUsageDescription</key>
+                        <string>NicheLooper spielt über Handys im WLAN.</string>
                     """.trimIndent()
                 }
             }

@@ -550,6 +550,58 @@ Java_nichelooper_audio_AudioEngine_nativeLoadBank(
     return ok ? JNI_TRUE : JNI_FALSE;
 }
 
+// ---- Undo, latency, phone speakers ----------------------------------------
+
+JNIEXPORT jboolean JNICALL
+Java_nichelooper_audio_AudioEngine_nativeCanUndo(JNIEnv* /*env*/, jobject /*thiz*/) {
+    return gEngine.looper().canUndo() ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_nichelooper_audio_AudioEngine_nativeIsUndone(JNIEnv* /*env*/, jobject /*thiz*/) {
+    return gEngine.looper().isUndone() ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT void JNICALL
+Java_nichelooper_audio_AudioEngine_nativeSetLatencyMs(JNIEnv* /*env*/, jobject /*thiz*/, jfloat ms) {
+#if defined(__APPLE__)
+    if (gEngine.phonesActive()) {
+        return;  // measured, see MacAudioEngine::sendToPhones()
+    }
+#endif
+    gEngine.looper().setLatencyFrames(static_cast<int32_t>(ms * 0.001f * static_cast<float>(gEngine.sampleRate())));
+}
+
+// null unless phones are the output.
+JNIEXPORT jstring JNICALL
+Java_nichelooper_audio_AudioEngine_nativePhoneStatus(JNIEnv* env, jobject /*thiz*/) {
+#if defined(__APPLE__)
+    if (gEngine.phonesActive()) {
+        if (gEngine.phonesBlocked()) {
+            return env->NewStringUTF("macOS blockiert: Lokales Netzwerk f\u00fcr NicheLooper erlauben");
+        }
+        std::string text;
+        for (const auto& phone : gEngine.phones()) {
+            static const char* const sides[] = {"links", "stereo", "rechts"};
+            std::string name = phone.name;  // from the network, and maybe cut within a character
+            for (char& c : name) {
+                if (c < 0x20 || c == 0x7f) {
+                    c = '?';
+                }
+            }
+            text += (text.empty() ? "" : ", ") + name + " (" + sides[phone.side] + ")";
+        }
+        if (text.empty()) {
+            return env->NewStringUTF("Warte auf die Handy-App \u2026");
+        }
+        text += " \u00b7 " + std::to_string(static_cast<int>(gEngine.phonesDelaySeconds() * 1000.0 + 0.5)) + " ms";
+        return env->NewStringUTF(text.c_str());
+    }
+#endif
+    (void)env;
+    return nullptr;
+}
+
 // ---- Process shutdown -----------------------------------------------------
 
 // Called from the JVM shutdown hook (every quit path: window close, Cmd+Q,

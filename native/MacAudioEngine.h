@@ -11,6 +11,7 @@
 
 #include "AuPluginChain.h"
 #include "LooperEngine.h"
+#include "NetSpeakers.h"
 
 /**
  * Full-duplex CoreAudio engine (via miniaudio) — the macOS counterpart of
@@ -19,7 +20,9 @@
  * Oboe version there is no manual input drain.
  *
  * Device selection works by index into the most recent enumeration
- * (refreshDevices()); index < 0 selects the system default device.
+ * (refreshDevices()); index < 0 selects the system default device. The last output
+ * is not a device but phones on the Wi-Fi (NetSpeakers): then only the capture side is
+ * opened, and the looper makes up for the phones' delay by itself.
  *
  * The audio callback is allocation-free, lock-free and log-free. All buffers
  * are sized in start(). Control values cross threads via atomics only.
@@ -106,6 +109,12 @@ public:
         mLoopFxMix.store(std::clamp(mix, 0.0f, 1.0f), std::memory_order_relaxed);
     }
 
+    // App thread: the phones playing right now, empty unless they are the output.
+    std::vector<NetSpeakers::Phone> phones() { return mPhones.phones(); }
+    bool phonesActive() const { return mPhonesActive.load(std::memory_order_relaxed); }
+    bool phonesBlocked() const { return mPhones.blocked(); }
+    double phonesDelaySeconds() const { return mPhones.delaySeconds(); }
+
     int32_t sampleRate() const { return mSampleRate; }
     int32_t framesPerBurst() const { return mFramesPerBurst; }
 
@@ -123,6 +132,7 @@ private:
 
     void onAudio(float* output, const float* input, int32_t numFrames);
     void processChunk(float* output, const float* input, int32_t numFrames);
+    void sendToPhones(int32_t numFrames);
 
     bool ensureContextLocked();
     void stopLocked();
@@ -144,6 +154,12 @@ private:
 
     LooperEngine mLooper;
     PluginChainManager mPlugins;
+
+    NetSpeakers mPhones;
+    std::atomic<bool> mPhonesActive{false};
+    double mInputLatency = 0.0;    // seconds, as reported by macOS
+    int64_t mPhoneFrame = 0;       // audio thread only
+    double mPhoneClock = 0.0;      // audio thread only, smoothed time of mPhoneFrame
 
     // Pre-allocated conversion buffers (sized in start()).
     std::vector<float> mMonoIn;

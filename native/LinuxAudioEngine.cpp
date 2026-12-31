@@ -162,6 +162,7 @@ bool LinuxAudioEngine::start(int32_t inputIndex, int32_t outputIndex) {
     mOutputChannels = static_cast<int32_t>(mDevice->playback.channels);
     mFramesPerBurst = static_cast<int32_t>(mDevice->playback.internalPeriodSizeInFrames);
 
+    mLooper.setUndoEnabled(true);
     mLooper.prepare(mSampleRate, kMaxLoopSeconds);
     mPlugins.prepare(mSampleRate, kMaxBlockFrames);
 

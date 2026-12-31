@@ -37,6 +37,23 @@ void LooperEngine::prepare(int32_t sampleRate, int32_t maxLoopSeconds, bool enab
         std::vector<float>().swap(mHistory);
         std::vector<float>().swap(mRefPre);
     }
+    mRoute.assign(static_cast<size_t>(sampleRate) + 1, -1);
+    mRoutePos = 0;
+    mLatency = 0;
+    mTailRemaining = 0;
+    if (mUndoWanted) {
+        mUndoBuffer.assign(static_cast<size_t>(mMaxFrames), 0.0f);
+        mUndoTag.assign(static_cast<size_t>(mMaxFrames), 0);
+        mLayerUndone.assign(65536, 0);
+        mCleanUndoBuffer.assign(mCleanBuffer.size(), 0.0f);
+    } else {
+        std::vector<float>().swap(mUndoBuffer);
+        std::vector<float>().swap(mCleanUndoBuffer);
+        std::vector<uint16_t>().swap(mUndoTag);
+        std::vector<uint8_t>().swap(mLayerUndone);
+    }
+    mLayer = 0;
+    resetUndo();
     mCleanReady.store(false, std::memory_order_relaxed);
     mCleanMixNow = 0.0f;
     mHistoryPos = 0;
@@ -77,7 +94,9 @@ int32_t LooperEngine::copyLoop(float* dest, int32_t maxSamples) const {
     // Save what is heard: the filtered version while the drum filter is on.
     const bool clean = mCleanReady.load(std::memory_order_acquire) &&
                        mDrumFilterOn.load(std::memory_order_relaxed);
-    std::copy_n(clean ? mCleanBuffer.data() : mBuffer.data(), n, dest);
+    for (int32_t i = 0; i < n; ++i) {
+        dest[i] = clean ? cleanSample(i) : loopSample(i);
+    }
     return n;
 }
 
@@ -142,6 +161,9 @@ bool LooperEngine::prepareDrumFilter() {
     // overdub since the snapshot only added to mBuffer: carry it over.
     for (int32_t n = 0; n < length; ++n) {
         mCleanBuffer[n] = std::clamp(clean[n] + (mBuffer[n] - recorded[n]), -1.0f, 1.0f);
+        if (!mCleanUndoBuffer.empty() && mUndoTag[n] != 0) {
+            mCleanUndoBuffer[n] = std::clamp(clean[n] + (mUndoBuffer[n] - recorded[n]), -1.0f, 1.0f);
+        }
     }
     if (!unchanged()) {
         return false;
@@ -154,6 +176,94 @@ bool LooperEngine::prepareDrumFilter() {
         return false;
     }
     return true;
+}
+
+// Starts a take whose first frame was (or is) rendered at output position 0, with
+// the output now at `position`. Input played before position 0 is dropped.
+void LooperEngine::beginTake(int32_t position) {
+    mPosition = position;
+    const auto size = static_cast<int32_t>(mRoute.size());
+    for (int32_t k = 1; k <= mLatency; ++k) {
+        mRoute[(mRoutePos - k + size) % size] = std::max(position - k, -1);
+    }
+}
+
+// The take was closed at `length`, but the input for [written, length) is still on
+// its way. Silence it first: the buffer may hold an older take there.
+void LooperEngine::beginTail(int32_t written, int32_t length) {
+    const int32_t from = std::clamp(written, 0, length);
+    std::fill(mBuffer.begin() + from, mBuffer.begin() + length, 0.0f);
+    mTailRemaining = length - written;
+}
+
+// Call exactly once per frame with the position being rendered (-1 = none).
+// Returns the position the current input frame belongs to.
+int32_t LooperEngine::routeInput(int32_t position) {
+    const auto size = static_cast<int32_t>(mRoute.size());
+    mRoute[mRoutePos] = position;
+    int32_t from = mRoutePos - mLatency;
+    if (from < 0) {
+        from += size;
+    }
+    if (++mRoutePos >= size) {
+        mRoutePos = 0;
+    }
+    return mRoute[from];
+}
+
+void LooperEngine::resetUndo() {
+    std::fill(mLayerUndone.begin(), mLayerUndone.end(), static_cast<uint8_t>(0));
+    mLayerValid = false;
+    mSharedCanUndo.store(false, std::memory_order_relaxed);
+    mSharedUndone.store(false, std::memory_order_relaxed);
+}
+
+void LooperEngine::beginOverdubLayer() {
+    if (mUndoTag.empty()) {
+        return;
+    }
+    // 65535 overdubs in one session: from there on they just join the last layer.
+    if (mLayer < 65535) {
+        ++mLayer;
+    }
+    mLayerValid = true;
+    mSharedCanUndo.store(true, std::memory_order_relaxed);
+    mSharedUndone.store(false, std::memory_order_relaxed);
+}
+
+void LooperEngine::toggleUndo() {
+    if (!mLayerValid) {
+        return;
+    }
+    const bool undone = mLayerUndone[mLayer] == 0;
+    mLayerUndone[mLayer] = undone ? 1 : 0;
+    mSharedUndone.store(undone, std::memory_order_relaxed);
+    fadeInPlayback(mLastLoopSample);
+}
+
+void LooperEngine::overdub(int32_t pos, float in, bool cleanReady) {
+    const bool clean = cleanReady && !mCleanBuffer.empty();
+    if (!mUndoTag.empty() && mUndoTag[pos] != mLayer) {
+        if (clean) {
+            const float cleanBase = cleanSample(pos);
+            mCleanUndoBuffer[pos] = cleanBase;
+            mCleanBuffer[pos] = cleanBase;
+        }
+        const float base = loopSample(pos);
+        mUndoBuffer[pos] = base;
+        mBuffer[pos] = base;
+        mUndoTag[pos] = static_cast<uint16_t>(mLayer);
+    }
+    mBuffer[pos] = std::clamp(mBuffer[pos] + in, -1.0f, 1.0f);
+    if (clean) {
+        mCleanBuffer[pos] = std::clamp(mCleanBuffer[pos] + in, -1.0f, 1.0f);
+    }
+}
+
+void LooperEngine::fadeInPlayback(float from) {
+    mJumpFadeFrom = from;
+    mJumpFadeTotal = std::max(1, std::min(128, mBarLengthFrames / 4));
+    mJumpFadeRemaining = mJumpFadeTotal;
 }
 
 void LooperEngine::clearBarsAndArrangement() {
@@ -195,8 +305,12 @@ void LooperEngine::initBarsAndArrangement(int32_t framesPerBar, int32_t initialO
                               std::memory_order_release);
     }
     mArrangementLen.store(mRecordedBars, std::memory_order_release);
-    mArrStep = 0;
+    mArrStep = mBarLengthFrames > 0 ? initialOffsetFrames / mBarLengthFrames : 0;
     mArrFrameInBar = mBarLengthFrames > 0 ? (initialOffsetFrames % mBarLengthFrames) : 0;
+    if (mArrStep >= mRecordedBars) {
+        mArrStep = 0;
+        mArrFrameInBar = 0;
+    }
     mPrevPlayedBar = 0;
     mJumpFadeRemaining = 0;
     mLastLoopSample = 0.0f;
@@ -207,12 +321,17 @@ void LooperEngine::initBarsAndArrangement(int32_t framesPerBar, int32_t initialO
 }
 
 void LooperEngine::finalizeLoop(int32_t framesPerBar) {
-    mLoopLength = mPosition;
+    // Ends exactly at the input that has arrived. The player is already mLatency
+    // frames into the repeat by the time the output is heard, so start there.
+    mLoopLength = std::max(0, mPosition - mLatency);
     mSharedLoopLength.store(mLoopLength, std::memory_order_relaxed);
-    mPosition = 0;
+    mPosition = mLoopLength > 0 ? mLatency % mLoopLength : 0;
     mPendingClose = 0;
     mFoldRemaining = 0;
-    initBarsAndArrangement(framesPerBar, 0);
+    initBarsAndArrangement(framesPerBar, mPosition);
+    if (mPosition > 0) {
+        fadeInPlayback(0.0f);
+    }
     // A zero-length loop (double-tap within one block) degenerates to Empty.
     setState(mLoopLength > 0 ? LooperState::Playing : LooperState::Empty);
 }
@@ -223,7 +342,9 @@ void LooperEngine::finalizeLoopQuantized(const RhythmParams& rp) {
         return;
     }
     const int32_t bar = rp.framesPerBar;
-    int64_t bars = (static_cast<int64_t>(mPosition) + bar / 2) / bar;  // nearest
+    // The player's position in the take, which is what the press refers to.
+    const int32_t written = mPosition - mLatency;
+    int64_t bars = (static_cast<int64_t>(written) + bar / 2) / bar;  // nearest
     if (bars < 1) {
         bars = 1;
     }
@@ -239,7 +360,7 @@ void LooperEngine::finalizeLoopQuantized(const RhythmParams& rp) {
         // start (the player kept playing over the repeat) and continue
         // playback in place. Overhang < half a bar by construction.
         const int32_t overhang = mPosition - length;
-        for (int32_t k = 0; k < overhang; ++k) {
+        for (int32_t k = 0; k < written - length; ++k) {
             mBuffer[k] = std::clamp(mBuffer[k] + mBuffer[length + k], -1.0f, 1.0f);
             if (!mRefBuffer.empty()) {
                 mRefBuffer[k] += mRefBuffer[length + k];
@@ -247,9 +368,17 @@ void LooperEngine::finalizeLoopQuantized(const RhythmParams& rp) {
         }
         mLoopLength = length;
         mSharedLoopLength.store(length, std::memory_order_relaxed);
-        initBarsAndArrangement(rp.framesPerBar, overhang);
-        mPosition = overhang;
+        mPosition = overhang % length;
+        initBarsAndArrangement(rp.framesPerBar, mPosition);
         mPendingClose = 0;
+        if (written < length) {
+            // Late output only: the player pressed before the line they hear.
+            beginTail(written, length);
+            mFoldRemaining = mFoldEnabled.load(std::memory_order_relaxed) ? bar / 2 : 0;
+        }
+        if (mLatency > 0) {
+            fadeInPlayback(0.0f);
+        }
         setState(LooperState::Playing);
     } else {
         // Pressed just before the bar line: keep recording until it.
@@ -282,7 +411,10 @@ void LooperEngine::startRecording(const RhythmParams& rp) {
     mSharedLoopLength.store(0, std::memory_order_relaxed);
     mPosition = 0;
     mPendingClose = 0;
+    mTailRemaining = 0;
     clearBarsAndArrangement();
+    resetUndo();
+    beginTake(0);  // nothing played before the take may reach it
 
     const bool countIn =
             mCountInEnabled.load(std::memory_order_relaxed) && rp.framesPerBar > 0;
@@ -297,11 +429,18 @@ void LooperEngine::startRecording(const RhythmParams& rp) {
         // The jump to phase 0 can land on the step the sequencer is already
         // on; clear it so the downbeat is guaranteed to sound.
         mRhythm.resetStepTracking();
+    } else if (gridPhase >= 0 && gridPhase < mLatency) {
+        // The bar line is out already, but the player has not heard it yet:
+        // that is the one they are pressing for.
+        beginTake(gridPhase);
     } else if (gridPhase >= 0) {
         // No count-in: just finish the running bar so recording starts on
         // the bar line the player hears, grid untouched.
         wait = (rp.framesPerBar - gridPhase) % rp.framesPerBar;
         startPhase = gridPhase;
+    } else {
+        // Nothing to play along to: the take starts with the input arriving now.
+        beginTake(mLatency);
     }
 
     if (wait > 0) {
@@ -362,6 +501,7 @@ void LooperEngine::applyCommand(LooperCommand command, const RhythmParams& rp) {
             if (s == LooperState::Overdubbing) {
                 setState(LooperState::Playing);
             } else if (s == LooperState::Playing) {
+                beginOverdubLayer();
                 setState(LooperState::Overdubbing);
             } else if (s == LooperState::Stopped && mLoopLength > 0) {
                 mPosition = 0;
@@ -369,6 +509,7 @@ void LooperEngine::applyCommand(LooperCommand command, const RhythmParams& rp) {
                 mArrFrameInBar = 0;
                 mJumpFadeRemaining = 0;
                 mLastLoopSample = 0.0f;
+                beginOverdubLayer();
                 setState(LooperState::Overdubbing);
             }
             break;
@@ -408,6 +549,8 @@ void LooperEngine::applyCommand(LooperCommand command, const RhythmParams& rp) {
             mSharedLoopLength.store(0, std::memory_order_relaxed);
             mPosition = 0;
             mPendingClose = 0;
+            mTailRemaining = 0;
+            resetUndo();
             mFreeClock = 0;
             clearBarsAndArrangement();
             setState(LooperState::Empty);
@@ -419,8 +562,19 @@ void LooperEngine::applyCommand(LooperCommand command, const RhythmParams& rp) {
             mLoopLength = mPendingLoadLength.load(std::memory_order_acquire);
             mSharedLoopLength.store(mLoopLength, std::memory_order_relaxed);
             mPosition = 0;
+            mTailRemaining = 0;
+            resetUndo();
             initBarsAndArrangement(rp.framesPerBar, 0);
             setState(mLoopLength > 0 ? LooperState::Playing : LooperState::Empty);
+            break;
+        case LooperCommand::Undo:
+            if (s == LooperState::Overdubbing) {
+                setState(LooperState::Playing);
+            }
+            if (s == LooperState::Overdubbing || s == LooperState::Playing ||
+                s == LooperState::Stopped) {
+                toggleUndo();
+            }
             break;
         case LooperCommand::None:
             break;
@@ -430,6 +584,14 @@ void LooperEngine::applyCommand(LooperCommand command, const RhythmParams& rp) {
 void LooperEngine::process(const float* input, float* output, int32_t numFrames,
                            float* rhythmOut) {
     const RhythmParams rp = mRhythm.beginBlock();
+
+    // A take is written with the latency it was started with.
+    const LooperState before = state();
+    if (before != LooperState::Recording && before != LooperState::CountIn &&
+        mTailRemaining <= 0) {
+        mLatency = std::clamp(mLatencyWanted.load(std::memory_order_relaxed), 0,
+                              static_cast<int32_t>(mRoute.size()) - 1);
+    }
 
     const auto pending = static_cast<LooperCommand>(
             mCommand.exchange(static_cast<int32_t>(LooperCommand::None),
@@ -463,9 +625,22 @@ void LooperEngine::process(const float* input, float* output, int32_t numFrames,
         // Take position recorded this frame (its speaker output is stored there); -1 = none.
         int32_t refIndex = -1;
         bool clicks = rp.metronome;
+        // The rest of a closed take, whatever the looper does by now.
+        const auto writeTail = [&](int32_t target) {
+            if (mTailRemaining <= 0) {
+                return false;
+            }
+            --mTailRemaining;
+            if (target >= 0 && target < mLoopLength) {
+                mBuffer[target] = input[i];
+                refIndex = target;
+            }
+            return true;
+        };
         switch (s) {
-            case LooperState::Recording:
-                if (mTakePending) {
+            case LooperState::Recording: {
+                const int32_t target = routeInput(mPosition);
+                if (mTakePending && target >= 0) {
                     if (!mHistory.empty()) {
                         // Speaker history up to the frame before the take, oldest first.
                         const size_t h = mHistory.size();
@@ -476,8 +651,10 @@ void LooperEngine::process(const float* input, float* output, int32_t numFrames,
                     mTakePending = false;
                     mTake.fetch_add(1, std::memory_order_release);
                 }
-                refIndex = mPosition;
-                mBuffer[mPosition] = input[i];
+                if (target >= 0) {
+                    refIndex = target;
+                    mBuffer[target] = input[i];
+                }
                 output[i] = 0.0f;
                 // Recording always starts on beat 1, so the record head IS
                 // the bar phase.
@@ -491,6 +668,7 @@ void LooperEngine::process(const float* input, float* output, int32_t numFrames,
                     // the loop start for half a bar (see class comment).
                     mLoopLength = mPendingClose;
                     mSharedLoopLength.store(mLoopLength, std::memory_order_relaxed);
+                    beginTail(mPosition - mLatency, mLoopLength);
                     mPosition = 0;
                     mPendingClose = 0;
                     initBarsAndArrangement(rp.framesPerBar, 0);
@@ -505,6 +683,7 @@ void LooperEngine::process(const float* input, float* output, int32_t numFrames,
                     s = state();
                 }
                 break;
+            }
             case LooperState::Playing:
             case LooperState::Overdubbing: {
                 const bool isOverdub = (s == LooperState::Overdubbing);
@@ -547,18 +726,14 @@ void LooperEngine::process(const float* input, float* output, int32_t numFrames,
                     mLastLoopSample = sample;
                     output[i] = sample * loopGain;
 
-                    if (!isOverdub && mFoldRemaining > 0) {
-                        if (mArrFrameInBar < mLoopLength) {
-                            mBuffer[mArrFrameInBar] =
-                                    std::clamp(mBuffer[mArrFrameInBar] + input[i], -1.0f, 1.0f);
-                        }
-                        --mFoldRemaining;
-                    } else if (isOverdub && primaryReadPos >= 0 && primaryReadPos < mLoopLength) {
-                        mBuffer[primaryReadPos] =
-                                std::clamp(mBuffer[primaryReadPos] + input[i], -1.0f, 1.0f);
-                        if (cleanReady && !mCleanBuffer.empty()) {
-                            mCleanBuffer[primaryReadPos] =
-                                    std::clamp(mCleanBuffer[primaryReadPos] + input[i], -1.0f, 1.0f);
+                    int32_t target = routeInput(primaryReadPos);
+                    if (!writeTail(target) && target >= 0) {
+                        target %= mLoopLength;  // rendered before the take was closed
+                        if (isOverdub) {
+                            overdub(target, input[i], cleanReady);
+                        } else if (mFoldRemaining > 0) {
+                            mBuffer[target] = std::clamp(mBuffer[target] + input[i], -1.0f, 1.0f);
+                            --mFoldRemaining;
                         }
                     }
 
@@ -589,18 +764,17 @@ void LooperEngine::process(const float* input, float* output, int32_t numFrames,
                     }
                 } else {
                     output[i] = playbackSample(mPosition) * loopGain;
-                    if (!isOverdub && mFoldRemaining > 0) {
-                        mBuffer[mPosition] =
-                                std::clamp(mBuffer[mPosition] + input[i], -1.0f, 1.0f);
-                        --mFoldRemaining;
-                    } else if (isOverdub) {
-                        mBuffer[mPosition] =
-                                std::clamp(mBuffer[mPosition] + input[i], -1.0f, 1.0f);
-                        if (cleanReady && !mCleanBuffer.empty()) {
-                            mCleanBuffer[mPosition] =
-                                    std::clamp(mCleanBuffer[mPosition] + input[i], -1.0f, 1.0f);
+                    int32_t target = routeInput(mPosition);
+                    if (!writeTail(target) && target >= 0) {
+                        target %= mLoopLength;  // rendered before the take was closed
+                        if (isOverdub) {
+                            overdub(target, input[i], cleanReady);
+                        } else if (mFoldRemaining > 0) {
+                            mBuffer[target] = std::clamp(mBuffer[target] + input[i], -1.0f, 1.0f);
+                            --mFoldRemaining;
                         }
                     }
+
                     if (clockWanted && rp.framesPerBar > 0) {
                         phase = mPosition % rp.framesPerBar;
                     }
@@ -611,6 +785,7 @@ void LooperEngine::process(const float* input, float* output, int32_t numFrames,
                 break;
             }
             case LooperState::CountIn:
+                routeInput(-1);
                 output[i] = 0.0f;
                 // The count-in / bar-line wait runs on its own bar phase so
                 // already-running drums and clicks continue in time (the
@@ -634,6 +809,7 @@ void LooperEngine::process(const float* input, float* output, int32_t numFrames,
                 break;
             case LooperState::Empty:
             case LooperState::Stopped:
+                writeTail(routeInput(-1));
                 output[i] = 0.0f;
                 if (clockWanted && rp.framesPerBar > 0) {
                     // Free-running clock so you can practice to the drums
@@ -850,7 +1026,7 @@ void LooperEngine::computeBarLevels(float* outLevels, int32_t maxBars) const {
         const int32_t end = std::min(start + barLen, bufSize);
         float peak = 0.0f;
         for (int32_t idx = start; idx < end; idx += stride) {
-            const float v = std::fabs(mBuffer[idx]);
+            const float v = std::fabs(loopSample(idx));
             if (v > peak) {
                 peak = v;
             }
