@@ -16,6 +16,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import nichelooper.audio.AudioEngine
 import nichelooper.audio.ChainPresets
+import nichelooper.audio.DeviceStore
 import nichelooper.audio.DrumKitLoader
 import nichelooper.audio.LatencyStore
 import nichelooper.audio.LoopLibrary
@@ -78,6 +79,7 @@ data class TransportUiState(
     val undone: Boolean = false,
     val latencies: Map<String, Int> = emptyMap(),  // ms per output device
     val phoneStatus: String? = null,     // set while phones are the output
+    val inputSilent: Boolean = false,    // not even noise: macOS withholds the input
     val autoLoopEnabled: Boolean = false,
     val autoLoopBars: Int = 4,           // 1..32
     val recordedBars: Int = 0,
@@ -131,6 +133,11 @@ class TransportViewModel {
     val uiState: StateFlow<TransportUiState> = _uiState.asStateFlow()
 
     private val startInProgress = AtomicBoolean(false)
+
+    // The user's choice; stays put while the device is unplugged.
+    @Volatile
+    private var wantedDevices = DeviceStore.load()
+    private var silentPolls = 0
 
     init {
         // Watch the device list (hot-plug); also does the very first
@@ -189,6 +196,7 @@ class TransportViewModel {
                         onTakeClosed()
                     }
                     val inPeak = AudioEngine.readInputPeak()
+                    silentPolls = if (inPeak == 0f) silentPolls + 1 else 0
                     val fxPeak = AudioEngine.readFxPeak()
                     val outPeak = AudioEngine.readOutputPeak()
                     val recBars = AudioEngine.recordedBars
@@ -214,6 +222,7 @@ class TransportViewModel {
                             canUndo = AudioEngine.canUndo,
                             undone = AudioEngine.isUndone,
                             phoneStatus = AudioEngine.phoneStatus,
+                            inputSilent = silentPolls * POLL_MS > 3000,
                             positionFrames = AudioEngine.positionFrames,
                             countInBar = AudioEngine.countInBar,
                             loopLengthFrames = AudioEngine.loopLengthFrames,
@@ -258,9 +267,11 @@ class TransportViewModel {
             s.copy(
                 inputDevices = inputs,
                 outputDevices = outputs,
-                selectedInput = s.selectedInput?.takeIf { it in inputs }
+                selectedInput = wantedDevices.input?.takeIf { it in inputs && !s.engineRunning }
+                    ?: s.selectedInput?.takeIf { it in inputs }
                     ?: inputs.getOrNull(defaultIn) ?: inputs.firstOrNull(),
-                selectedOutput = s.selectedOutput?.takeIf { it in outputs }
+                selectedOutput = wantedDevices.output?.takeIf { it in outputs && !s.engineRunning }
+                    ?: s.selectedOutput?.takeIf { it in outputs }
                     ?: outputs.getOrNull(defaultOut) ?: outputs.firstOrNull(),
             )
         }
@@ -357,6 +368,7 @@ class TransportViewModel {
                     canUndo = false,
                     undone = false,
                     phoneStatus = null,
+                    inputSilent = false,
                     looperState = LooperState.EMPTY,
                     positionFrames = 0,
                     countInBar = 0,
@@ -377,12 +389,19 @@ class TransportViewModel {
 
     fun selectInputDevice(name: String) {
         _uiState.update { it.copy(selectedInput = name) }
+        rememberDevices(wantedDevices.copy(input = name))
         restartIfRunning()
     }
 
     fun selectOutputDevice(name: String) {
         _uiState.update { it.copy(selectedOutput = name) }
+        rememberDevices(wantedDevices.copy(output = name))
         restartIfRunning()
+    }
+
+    private fun rememberDevices(devices: DeviceStore.Devices) {
+        wantedDevices = devices
+        scope.launch(Dispatchers.IO) { DeviceStore.save(devices) }
     }
 
     // A device change while running moves the whole duplex engine (the

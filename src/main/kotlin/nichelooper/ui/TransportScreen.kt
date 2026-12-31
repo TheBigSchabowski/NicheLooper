@@ -531,6 +531,19 @@ private fun DeviceCard(
                 selected = state.selectedInput,
                 onSelect = onSelectInput,
             )
+            if (state.inputSilent) {
+                Text(
+                    if (Platform.isMac) {
+                        "Vom Eingang kommt nur Stille. Nach einem Update hält macOS ihn oft zurück: App beenden, " +
+                            "im Terminal „tccutil reset Microphone com.example.nichelooper“ ausführen, App öffnen " +
+                            "und die Frage nach dem Mikrofon erlauben."
+                    } else {
+                        "Vom Eingang kommt nur Stille."
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error,
+                )
+            }
             DeviceSelector(
                 label = "Output",
                 devices = state.outputDevices,

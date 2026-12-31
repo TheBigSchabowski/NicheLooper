@@ -255,6 +255,10 @@ compose.desktop {
             modules("java.desktop", "java.logging")
             macOS {
                 bundleID = "com.example.nichelooper"
+                // The app is signed with the hardened runtime. Without the audio-input entitlement macOS never asks
+                // for the microphone and hands out silence.
+                entitlementsFile.set(project.file("packaging/entitlements.plist"))
+                runtimeEntitlementsFile.set(project.file("packaging/entitlements.plist"))
                 infoPlist {
                     extraKeysRawXml = """
                         <key>NSMicrophoneUsageDescription</key>

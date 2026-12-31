@@ -349,6 +349,10 @@ void MacAudioEngine::sendToPhones(int32_t numFrames) {
     } else {
         mPhoneClock += error * 0.01;
     }
+    // Phone speakers are weak. Loud passages are caught by the limiter behind this.
+    for (int32_t i = 0; i < numFrames; ++i) {
+        mMonoOut[static_cast<size_t>(i)] *= 2.0f;
+    }
     mPhones.write(mMonoOut.data(), mMonoOut.data(), numFrames, mPhoneFrame, mPhoneClock);
     mPhoneFrame += numFrames;
     mPhoneClock += static_cast<double>(numFrames) / mSampleRate;
