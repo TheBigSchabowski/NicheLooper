@@ -11,6 +11,7 @@
 
 #include "LinuxVstPluginChain.h"
 #include "LooperEngine.h"
+#include "OutputVolume.h"
 
 /**
  * Full-duplex audio engine for Linux (via miniaudio) — the counterpart of
@@ -51,10 +52,20 @@ public:
     int32_t defaultInputIndex();
     int32_t defaultOutputIndex();
 
-    // App thread. Opens + starts the duplex device on the given indices
-    // (into the last enumeration; < 0 = system default). Returns false (and
-    // leaves everything closed) on any failure.
-    bool start(int32_t inputIndex, int32_t outputIndex);
+    // App thread. Opens + starts the duplex device on the given indices (into
+    // the last enumeration; < 0 or an empty list = system default). There is one
+    // output here, the first of the list. keepLoop: only the devices change, the
+    // loop and all settings stay. Returns false (and leaves everything closed) on
+    // any failure.
+    bool start(int32_t inputIndex, const std::vector<int32_t>& outputs, bool keepLoop);
+
+    void setOutputLatencies(const std::vector<float>& ms) {
+        const float only = ms.empty() ? 0.0f : ms[0];
+        mLooper.setLatencyFrames(static_cast<int32_t>(only * 0.001f * static_cast<float>(mSampleRate)));
+    }
+    void setOutputVolumes(const std::vector<float>& gains) { mVolume.set(gains.empty() ? 1.0f : gains[0]); }
+    std::string outputStatus() { return {}; }
+    bool hasLostOutput() const { return false; }
 
     // App thread. Stops and closes the device. Safe to call repeatedly.
     void stop();
@@ -145,6 +156,7 @@ private:
     std::unique_ptr<ma_device> mDevice;
 
     LooperEngine mLooper;
+    OutputVolume mVolume;
     PluginChainManager mPlugins;
 
     // Pre-allocated conversion buffers (sized in start()).

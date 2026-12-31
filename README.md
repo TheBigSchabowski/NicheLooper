@@ -179,9 +179,15 @@ Amp-Sound auf; Umschalten ändert nur den Live-Sound, nie fertige Loops.
   Fenster öffnen, Signal verarbeiten, entfernen, Presets speichern und laden.
   Nicht getestet sind kommerzielle Plugins (NAM, TONEX, Neural DSP …) und die
   Tastatureingabe in Plugin-Fenstern.
-- **Latenzausgleich:** Über eine Bluetooth-Box hörst du alles später. Den Regler unter „Output“ auf diese
-  Verzögerung stellen, dann sitzen Overdubs trotzdem im Takt. Der Wert wird pro Ausgang gemerkt und gilt ab der
-  nächsten Aufnahme. Input und Output merkt sich die App für den nächsten Start.
+- **Mehrere Lautsprecher zugleich (Mac):** Im Output-Menü beliebig viele anhaken, z. B. Mac + Bluetooth-Box + Handys.
+  Loop und Drums warten auf den langsamsten und klingen überall gemeinsam, die Live-Gitarre kommt aus jedem so früh wie
+  möglich. Beim Umschalten bleibt der Loop erhalten.
+- **Lautstärke pro Ausgang:** 0–200 %, wird pro Ausgang gemerkt. Über 100 % werden laute Stellen abgerundet statt
+  abgeschnitten.
+- **Latenzausgleich:** Über eine Bluetooth-Box hörst du alles später. Den Regler auf diese Verzögerung stellen, dann
+  sitzen Overdubs trotzdem im Takt. Der Wert wird pro Ausgang gemerkt und gilt ab der nächsten Aufnahme. Bei mehreren
+  Lautsprechern steht er auf „auto“ und nimmt, was macOS meldet. Input und Outputs merkt sich die App für den nächsten
+  Start.
 - **Handy als Lautsprecher (nur Mac):** Als Output **Handy-Lautsprecher (WLAN)** wählen und auf einem oder mehreren
   Android-Handys die App aus [PhoneSpeakers](https://github.com/TheBigSchabowski/PhoneSpeakers) öffnen. Die
   Verzögerung wird gemessen und von selbst ausgeglichen. Der Ton geht **unverschlüsselt** durchs lokale Netz, also nur

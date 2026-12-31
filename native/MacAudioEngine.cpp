@@ -14,7 +14,7 @@ namespace {
 constexpr int32_t kPeriodFrames = 256;
 constexpr int32_t kMaxBlockFrames = 8192;
 // Capture only, there is no second device to keep in step.
-constexpr int32_t kPhonesPeriodFrames = 128;
+constexpr int32_t kRoutingPeriodFrames = 128;
 constexpr const char* kPhonesName = "Handy-Lautsprecher (WLAN)";
 
 double hostSeconds() {
@@ -83,6 +83,18 @@ bool MacAudioEngine::refreshDevices() {
         }
     }
     mOutputNames.emplace_back(kPhonesName);  // no id: start() tells it by the index
+
+    bool playing = mUsePhones;
+    bool lost = false;
+    for (Speaker& speaker : mSpeakers) {
+        const bool gone = speaker.output->lost();
+        lost = lost || gone;
+        playing = playing || !gone;
+    }
+    mLostOutput.store(lost, std::memory_order_relaxed);
+    if (!mSpeakers.empty() && !playing) {
+        mDisconnected.store(true, std::memory_order_relaxed);
+    }
     return true;
 }
 
@@ -106,28 +118,34 @@ int32_t MacAudioEngine::defaultOutputIndex() {
     return mDefaultOutput;
 }
 
-bool MacAudioEngine::start(int32_t inputIndex, int32_t outputIndex) {
+bool MacAudioEngine::start(int32_t inputIndex, const std::vector<int32_t>& outputs, bool keepLoop) {
     std::lock_guard<std::mutex> lock(mLock);
     stopLocked();
     mDisconnected.store(false, std::memory_order_relaxed);
+    mLostOutput.store(false, std::memory_order_relaxed);
 
     if (!ensureContextLocked()) {
         return false;
     }
+    keepLoop = keepLoop && mSampleRate > 0;
 
     ma_device_id* inputId = nullptr;
     if (inputIndex >= 0 && inputIndex < static_cast<int32_t>(mInputIds.size())) {
         inputId = &mInputIds[static_cast<size_t>(inputIndex)];
     }
+    const auto phonesIndex = static_cast<int32_t>(mOutputIds.size());
+    const auto isPhones = [&](int32_t index) { return index == phonesIndex; };
+    mUsePhones = std::any_of(outputs.begin(), outputs.end(), isPhones);
+    mRouting = mUsePhones || outputs.size() > 1;
     ma_device_id* outputId = nullptr;
-    if (outputIndex >= 0 && outputIndex < static_cast<int32_t>(mOutputIds.size())) {
-        outputId = &mOutputIds[static_cast<size_t>(outputIndex)];
+    if (!mRouting && !outputs.empty() && outputs[0] >= 0 && outputs[0] < phonesIndex) {
+        outputId = &mOutputIds[static_cast<size_t>(outputs[0])];
     }
 
-    const bool phones = outputIndex >= 0 && outputIndex == static_cast<int32_t>(mOutputIds.size());
-    ma_device_config config = ma_device_config_init(phones ? ma_device_type_capture : ma_device_type_duplex);
-    config.sampleRate = 0;  // native rate of the playback device
-    config.periodSizeInFrames = phones ? kPhonesPeriodFrames : kPeriodFrames;
+    ma_device_config config = ma_device_config_init(mRouting ? ma_device_type_capture : ma_device_type_duplex);
+    // 0 = native rate (of the playback device with duplex). A kept loop keeps its rate.
+    config.sampleRate = keepLoop ? static_cast<ma_uint32>(mSampleRate) : 0;
+    config.periodSizeInFrames = mRouting ? kRoutingPeriodFrames : kPeriodFrames;
     config.performanceProfile = ma_performance_profile_low_latency;
     config.capture.pDeviceID = inputId;
     config.capture.format = ma_format_f32;
@@ -143,54 +161,75 @@ bool MacAudioEngine::start(int32_t inputIndex, int32_t outputIndex) {
 
     mDevice = std::make_unique<ma_device>();
     if (ma_device_init(&mContext, &config, mDevice.get()) != MA_SUCCESS) {
-        std::fprintf(stderr, "NicheLooper: failed to open duplex device (in=%d out=%d)\n",
-                     inputIndex, outputIndex);
+        std::fprintf(stderr, "NicheLooper: failed to open the audio devices (in=%d, %zu outputs)\n",
+                     inputIndex, outputs.size());
         mDevice.reset();
         return false;
     }
 
     mSampleRate = static_cast<int32_t>(mDevice->sampleRate);
     mInputChannels = static_cast<int32_t>(mDevice->capture.channels);
-    mOutputChannels = phones ? 0 : static_cast<int32_t>(mDevice->playback.channels);
-    mFramesPerBurst = static_cast<int32_t>(phones ? mDevice->capture.internalPeriodSizeInFrames
-                                                  : mDevice->playback.internalPeriodSizeInFrames);
-    if (phones) {
-        const AudioObjectID input = mDevice->coreaudio.deviceObjectIDCapture;
-        mInputLatency = static_cast<double>(inputProperty(input, kAudioDevicePropertyLatency) +
-                                            inputProperty(input, kAudioDevicePropertySafetyOffset)) / mSampleRate;
-        mPhoneFrame = 0;
-        mPhoneClock = 0.0;
-        if (!mPhones.start(mSampleRate)) {
-            std::fprintf(stderr, "NicheLooper: UDP port %d is busy\n", net::kPort);
-            ma_device_uninit(mDevice.get());
-            mDevice.reset();
-            return false;
-        }
-        mPhonesActive.store(true, std::memory_order_release);
-    }
+    mOutputChannels = mRouting ? 0 : static_cast<int32_t>(mDevice->playback.channels);
+    mFramesPerBurst = static_cast<int32_t>(mRouting ? mDevice->capture.internalPeriodSizeInFrames
+                                                    : mDevice->playback.internalPeriodSizeInFrames);
 
-    mLooper.setUndoEnabled(true);
-    mLooper.prepare(mSampleRate, kMaxLoopSeconds);
+    if (!keepLoop) {
+        mLooper.setUndoEnabled(true);
+        mLooper.prepare(mSampleRate, kMaxLoopSeconds);
+    }
     mPlugins.prepare(mSampleRate, kMaxBlockFrames);
 
     mMaxBlockFrames = kMaxBlockFrames;
-    mMonoIn.assign(static_cast<size_t>(mMaxBlockFrames), 0.0f);
-    mMonoOut.assign(static_cast<size_t>(mMaxBlockFrames), 0.0f);
-    mMonoRhythm.assign(static_cast<size_t>(mMaxBlockFrames), 0.0f);
-    mMonoLoopWet.assign(static_cast<size_t>(mMaxBlockFrames), 0.0f);
+    for (auto* buffer : {&mMonoIn, &mMonoOut, &mMonoRhythm, &mMonoLoopWet, &mLive, &mLoopMix, &mSpeakerMix}) {
+        buffer->assign(static_cast<size_t>(mMaxBlockFrames), 0.0f);
+    }
 
-    if (ma_device_start(mDevice.get()) != MA_SUCCESS) {
-        std::fprintf(stderr, "NicheLooper: failed to start duplex device\n");
-        ma_device_uninit(mDevice.get());
-        mDevice.reset();
-        mPhonesActive.store(false);
-        mPhones.stop();
+    // The outputs exist before the capture callback runs, and they stay silent until it has.
+    const AudioObjectID input = mDevice->coreaudio.deviceObjectIDCapture;
+    if (mRouting) {
+        const double inputRate = mDevice->capture.internalSampleRate;
+        mInputLatency = static_cast<double>(inputProperty(input, kAudioDevicePropertyLatency) +
+                                            inputProperty(input, kAudioDevicePropertySafetyOffset)) / inputRate;
+        mFrame = 0;
+        mFrameTime = 0.0;
+        mClock.reset();
+        mAligner.prepare();
+        mPhonesLane = {};
+        if (mUsePhones && !mPhones.start(mSampleRate)) {
+            std::fprintf(stderr, "NicheLooper: UDP port %d is busy\n", net::kPort);
+            mUsePhones = false;
+        }
+        for (const int32_t index : outputs) {
+            if (index < 0 || index >= phonesIndex) {
+                mByOrder.push_back(nullptr);
+                continue;
+            }
+            const auto at = static_cast<size_t>(index);
+            mSpeakers.push_back({std::make_unique<MacOutput>(mOutputNames[at], mOutputIds[at].coreaudio)});
+            mByOrder.push_back(mSpeakers.back().output.get());
+        }
+    }
+    bool anySpeaker = mUsePhones || !mRouting;
+    for (Speaker& speaker : mSpeakers) {
+        const int captureFrames = static_cast<int>(
+                std::lround(static_cast<double>(mFramesPerBurst) * mSampleRate / mDevice->capture.internalSampleRate));
+        if (speaker.output->start(&mClock, mSampleRate, captureFrames, input)) {
+            anySpeaker = true;
+        } else {
+            std::fprintf(stderr, "NicheLooper: cannot open %s\n", speaker.output->name().c_str());
+            mLostOutput.store(true, std::memory_order_relaxed);
+        }
+    }
+
+    if (!anySpeaker || ma_device_start(mDevice.get()) != MA_SUCCESS) {
+        std::fprintf(stderr, "NicheLooper: failed to start the audio devices\n");
+        stopLocked();
         return false;
     }
 
     mRunning.store(true, std::memory_order_relaxed);
-    std::fprintf(stderr, "NicheLooper: engine started (rate=%d burst=%d inCh=%d outCh=%d)\n",
-                 mSampleRate, mFramesPerBurst, mInputChannels, mOutputChannels);
+    std::fprintf(stderr, "NicheLooper: engine started (rate=%d burst=%d inCh=%d outCh=%d speakers=%zu phones=%d)\n",
+                 mSampleRate, mFramesPerBurst, mInputChannels, mOutputChannels, mSpeakers.size(), mUsePhones ? 1 : 0);
     return true;
 }
 
@@ -207,9 +246,10 @@ void MacAudioEngine::stopLocked() {
         ma_device_uninit(mDevice.get());
         mDevice.reset();
     }
-    // The callback has finished for good, nobody writes to the phones any more.
-    mPhonesActive.store(false);
+    // The callback has finished for good, nobody writes to the outputs any more.
     mPhones.stop();
+    mByOrder.clear();
+    mSpeakers.clear();
 }
 
 void MacAudioEngine::dataTrampoline(ma_device* device, void* output,
@@ -325,40 +365,130 @@ void MacAudioEngine::processChunk(float* output, const float* input, int32_t num
         if (magnitude > outPeak) {
             outPeak = magnitude;
         }
-        float* frame = output + static_cast<size_t>(i) * mOutputChannels;
-        for (int32_t c = 0; c < mOutputChannels; ++c) {
-            frame[c] = sample;
-        }
-        mMonoOut[static_cast<size_t>(i)] = sample;
+        mSpeakerMix[static_cast<size_t>(i)] = sample;
     }
-    if (mPhonesActive.load(std::memory_order_acquire)) {
-        sendToPhones(numFrames);
+    if (mRouting) {
+        route(numFrames, outGain, monitor);
+    } else {
+        mOnlyVolume.apply(mSpeakerMix.data(), numFrames);
+        for (int32_t i = 0; i < numFrames; ++i) {
+            float* frame = output + static_cast<size_t>(i) * mOutputChannels;
+            std::fill_n(frame, mOutputChannels, mSpeakerMix[static_cast<size_t>(i)]);
+        }
     }
     if (outPeak > mOutputPeak.load(std::memory_order_relaxed)) {
         mOutputPeak.store(outPeak, std::memory_order_relaxed);
     }
 }
 
-void MacAudioEngine::sendToPhones(int32_t numFrames) {
+void MacAudioEngine::route(int32_t numFrames, float outGain, bool monitor) {
     // miniaudio does not pass on when a block was captured. The callback comes right
     // after its last frame, give or take some jitter that a slow average takes out.
     const double measured = hostSeconds() - static_cast<double>(numFrames) / mSampleRate;
-    const double error = measured - mPhoneClock;
-    if (mPhoneFrame == 0 || std::fabs(error) > 0.02) {
-        mPhoneClock = measured;
+    const double error = measured - mFrameTime;
+    if (mFrame == 0 || std::fabs(error) > 0.02) {
+        mFrameTime = measured;
     } else {
-        mPhoneClock += error * 0.01;
+        mFrameTime += error * 0.01;
     }
-    // Phone speakers are weak. Loud passages are caught by the limiter behind this.
-    for (int32_t i = 0; i < numFrames; ++i) {
-        mMonoOut[static_cast<size_t>(i)] *= 2.0f;
-    }
-    mPhones.write(mMonoOut.data(), mMonoOut.data(), numFrames, mPhoneFrame, mPhoneClock);
-    mPhoneFrame += numFrames;
-    mPhoneClock += static_cast<double>(numFrames) / mSampleRate;
 
-    const double delay = mPhones.delaySeconds();
-    if (delay > 0.0) {
-        mLooper.setLatencyFrames(static_cast<int32_t>(std::lround((delay + mInputLatency) * mSampleRate)));
+    for (int32_t i = 0; i < numFrames; ++i) {
+        const auto at = static_cast<size_t>(i);
+        mLive[at] = monitor ? mMonoIn[at] * outGain : 0.0f;
+        mLoopMix[at] = (mMonoOut[at] + mMonoRhythm[at]) * outGain;
     }
+    mAligner.push(mLoopMix.data(), numFrames);
+
+    const double phonesDelay = mUsePhones ? mPhones.delaySeconds() : 0.0;
+    double slowest = phonesDelay;
+    for (const Speaker& speaker : mSpeakers) {
+        slowest = std::max(slowest, speaker.output->delaySeconds());
+    }
+    // A speaker that has not been measured yet plays along without waiting.
+    const auto hold = [&](double delay) {
+        return delay > 0.0 ? static_cast<int>(std::lround((slowest - delay) * mSampleRate)) : 0;
+    };
+    const int slack = mSampleRate / 250;  // 4 ms, nobody hears that
+
+    for (Speaker& speaker : mSpeakers) {
+        mAligner.mix(speaker.lane, mLive.data(), mSpeakerMix.data(), numFrames,
+                     hold(speaker.output->delaySeconds()), slack);
+        speaker.volume->apply(mSpeakerMix.data(), numFrames);
+        speaker.output->write(mSpeakerMix.data(), numFrames, mFrame);
+    }
+    if (mUsePhones) {
+        mAligner.mix(mPhonesLane, mLive.data(), mSpeakerMix.data(), numFrames, hold(phonesDelay), slack);
+        // Phone speakers are weak. Loud passages are caught by the limiter behind this.
+        mOnlyVolume.apply(mSpeakerMix.data(), numFrames);
+        for (int32_t i = 0; i < numFrames; ++i) {
+            mSpeakerMix[static_cast<size_t>(i)] *= 2.0f;
+        }
+        mPhones.write(mSpeakerMix.data(), mSpeakerMix.data(), numFrames, mFrame, mFrameTime);
+    }
+    mClock.set(mFrame, mFrameTime);
+    mFrame += numFrames;
+    mFrameTime += static_cast<double>(numFrames) / mSampleRate;
+
+    if (slowest > 0.0) {
+        mLooper.setLatencyFrames(static_cast<int32_t>(std::lround((slowest + mInputLatency) * mSampleRate)));
+    }
+}
+
+void MacAudioEngine::setOutputLatencies(const std::vector<float>& ms) {
+    std::lock_guard<std::mutex> lock(mLock);
+    if (!mRouting) {
+        const float only = ms.empty() ? 0.0f : ms[0];
+        mLooper.setLatencyFrames(static_cast<int32_t>(only * 0.001f * static_cast<float>(mSampleRate)));
+        return;
+    }
+    for (size_t i = 0; i < std::min(ms.size(), mByOrder.size()); ++i) {
+        if (mByOrder[i] != nullptr) {
+            mByOrder[i]->setHeardAfter(ms[i]);
+        }
+    }
+}
+
+void MacAudioEngine::setOutputVolumes(const std::vector<float>& gains) {
+    std::lock_guard<std::mutex> lock(mLock);
+    if (!mRouting) {
+        mOnlyVolume.set(gains.empty() ? 1.0f : gains[0]);
+        return;
+    }
+    size_t speaker = 0;
+    for (size_t i = 0; i < std::min(gains.size(), mByOrder.size()); ++i) {
+        (mByOrder[i] == nullptr ? mOnlyVolume : *mSpeakers[speaker++].volume).set(gains[i]);
+    }
+}
+
+std::string MacAudioEngine::outputStatus() {
+    std::lock_guard<std::mutex> lock(mLock);
+    if (!mRouting || !mDevice) {
+        return {};
+    }
+    const auto milliseconds = [](double s) { return std::to_string(static_cast<int>(s * 1000.0 + 0.5)) + " ms"; };
+    std::string text;
+    const auto line = [&](const std::string& s) { text += (text.empty() ? "" : "\n") + s; };
+    if (mUsePhones) {
+        std::string names;
+        for (const auto& phone : mPhones.phones()) {
+            static const char* const sides[] = {"links", "stereo", "rechts"};
+            std::string name = phone.name;  // from the network, and maybe cut within a character
+            for (char& c : name) {
+                if (static_cast<unsigned char>(c) < 0x20 || static_cast<unsigned char>(c) >= 0x7f) {
+                    c = '?';
+                }
+            }
+            names += (names.empty() ? "" : ", ") + name + " (" + sides[std::clamp(phone.side, 0, 2)] + ")";
+        }
+        line(mPhones.blocked() ? "macOS blockiert die Handys: Lokales Netzwerk f\u00fcr NicheLooper erlauben"
+             : names.empty()  ? "Warte auf die Handy-App \u2026"
+                              : names + " \u00b7 " + milliseconds(mPhones.delaySeconds()));
+    } else if (std::count(mByOrder.begin(), mByOrder.end(), nullptr) > 0) {
+        line("Handys: Port belegt, l\u00e4uft noch ein anderer Looper?");
+    }
+    for (const Speaker& speaker : mSpeakers) {
+        line(speaker.output->name() + " \u00b7 " +
+             (speaker.output->active() ? milliseconds(speaker.output->delaySeconds()) : "getrennt"));
+    }
+    return text;
 }

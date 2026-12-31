@@ -5,9 +5,9 @@ import nichelooper.platform.UserDirs
 import java.io.File
 import java.util.Properties
 
-/** Remembers the chosen input and output, by name, for the next start. */
+/** Remembers the chosen input and outputs, by name, for the next start. */
 object DeviceStore {
-    data class Devices(val input: String? = null, val output: String? = null)
+    data class Devices(val input: String? = null, val outputs: List<String> = emptyList())
 
     private val file: File =
         if (Platform.isMac) {
@@ -19,15 +19,20 @@ object DeviceStore {
     fun load(): Devices = runCatching {
         val properties = Properties()
         if (file.isFile) file.reader().use(properties::load)
-        Devices(properties.getProperty("input"), properties.getProperty("output"))
+        // "output", "output.1", "output.2", …
+        val outputs = generateSequence(0) { it + 1 }.map { properties.getProperty(outputKey(it)) }
+            .takeWhile { it != null }.filterNotNull().toList()
+        Devices(properties.getProperty("input"), outputs)
     }.getOrDefault(Devices())
 
     fun save(devices: Devices): Boolean = runCatching {
         file.parentFile?.mkdirs()
         val properties = Properties()
         devices.input?.let { properties.setProperty("input", it) }
-        devices.output?.let { properties.setProperty("output", it) }
+        devices.outputs.forEachIndexed { i, name -> properties.setProperty(outputKey(i), name) }
         file.writer().use { properties.store(it, "NicheLooper devices") }
         true
     }.getOrDefault(false)
+
+    private fun outputKey(i: Int) = if (i == 0) "output" else "output.$i"
 }

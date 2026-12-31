@@ -115,7 +115,8 @@ int32_t LinuxAudioEngine::defaultOutputIndex() {
     return mDefaultOutput;
 }
 
-bool LinuxAudioEngine::start(int32_t inputIndex, int32_t outputIndex) {
+bool LinuxAudioEngine::start(int32_t inputIndex, const std::vector<int32_t>& outputs, bool keepLoop) {
+    const int32_t outputIndex = outputs.empty() ? -1 : outputs[0];
     std::lock_guard<std::mutex> lock(mLock);
     stopLocked();
     mDisconnected.store(false, std::memory_order_relaxed);
@@ -134,7 +135,9 @@ bool LinuxAudioEngine::start(int32_t inputIndex, int32_t outputIndex) {
     }
 
     ma_device_config config = ma_device_config_init(ma_device_type_duplex);
-    config.sampleRate = 0;  // native rate of the playback device
+    keepLoop = keepLoop && mSampleRate > 0;
+    // 0 = native rate of the playback device. A kept loop keeps its rate.
+    config.sampleRate = keepLoop ? static_cast<ma_uint32>(mSampleRate) : 0;
     config.periodSizeInFrames = kPeriodFrames;
     config.performanceProfile = ma_performance_profile_low_latency;
     config.capture.pDeviceID = inputId;
@@ -162,8 +165,10 @@ bool LinuxAudioEngine::start(int32_t inputIndex, int32_t outputIndex) {
     mOutputChannels = static_cast<int32_t>(mDevice->playback.channels);
     mFramesPerBurst = static_cast<int32_t>(mDevice->playback.internalPeriodSizeInFrames);
 
-    mLooper.setUndoEnabled(true);
-    mLooper.prepare(mSampleRate, kMaxLoopSeconds);
+    if (!keepLoop) {
+        mLooper.setUndoEnabled(true);
+        mLooper.prepare(mSampleRate, kMaxLoopSeconds);
+    }
     mPlugins.prepare(mSampleRate, kMaxBlockFrames);
 
     mMaxBlockFrames = kMaxBlockFrames;
@@ -313,10 +318,11 @@ void LinuxAudioEngine::processChunk(float* output, const float* input, int32_t n
         if (magnitude > outPeak) {
             outPeak = magnitude;
         }
-        float* frame = output + static_cast<size_t>(i) * mOutputChannels;
-        for (int32_t c = 0; c < mOutputChannels; ++c) {
-            frame[c] = sample;
-        }
+        mMonoOut[static_cast<size_t>(i)] = sample;
+    }
+    mVolume.apply(mMonoOut.data(), numFrames);
+    for (int32_t i = 0; i < numFrames; ++i) {
+        std::fill_n(output + static_cast<size_t>(i) * mOutputChannels, mOutputChannels, mMonoOut[static_cast<size_t>(i)]);
     }
     if (outPeak > mOutputPeak.load(std::memory_order_relaxed)) {
         mOutputPeak.store(outPeak, std::memory_order_relaxed);

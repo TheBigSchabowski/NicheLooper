@@ -73,6 +73,7 @@ if (onMac) {
             "DrumGate.cpp",
             "RhythmSection.cpp",
             "MacAudioEngine.cpp",
+            "MacOutput.cpp",
             "NetSpeakers.cpp",
             "AuPluginChain.mm",
             "miniaudio_impl.cpp",

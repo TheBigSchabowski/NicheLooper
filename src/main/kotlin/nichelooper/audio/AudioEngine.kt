@@ -69,12 +69,18 @@ object AudioEngine {
     val defaultInputIndex: Int get() = nativeGetDefaultInputIndex()
     val defaultOutputIndex: Int get() = nativeGetDefaultOutputIndex()
 
+    /** The last output on macOS: phones on the Wi-Fi. Same text as in MacAudioEngine.cpp. */
+    const val PHONES_OUTPUT = "Handy-Lautsprecher (WLAN)"
+
     /**
-     * Opens and starts the duplex device on the given device indices from the
-     * last [refreshDevices] enumeration (< 0 = system default). Returns false
-     * if the device could not be opened/started.
+     * Opens and starts the devices with the given indices from the last
+     * [refreshDevices] enumeration (< 0 or no output = system default). Several
+     * outputs play at the same time on macOS; on Linux the first one counts.
+     * [keepLoop]: only the devices change, the loop and all settings stay.
+     * Returns false if the devices could not be opened/started.
      */
-    fun start(inputIndex: Int, outputIndex: Int): Boolean = nativeStart(inputIndex, outputIndex)
+    fun start(inputIndex: Int, outputs: List<Int>, keepLoop: Boolean): Boolean =
+        nativeStart(inputIndex, outputs.toIntArray(), keepLoop)
 
     fun stop() = nativeStop()
 
@@ -117,13 +123,20 @@ object AudioEngine {
     val isUndone: Boolean get() = nativeIsUndone()
 
     /**
-     * How late the output is heard; overdubs are moved back by that much. Ignored for
-     * phones on the Wi-Fi, their delay is measured. Applies from the next take on.
+     * How late each output is heard, in the order given to [start]; overdubs are moved
+     * back by the longest. Ignored for phones on the Wi-Fi, their delay is measured. With
+     * several outputs 0 means what macOS reports. Applies from the next take on.
      */
-    fun setLatencyMs(ms: Float) = nativeSetLatencyMs(ms)
+    fun setOutputLatencies(ms: List<Float>) = nativeSetOutputLatencies(ms.toFloatArray())
 
-    /** Which phones are playing, or null when phones are not the output. */
-    val phoneStatus: String? get() = nativePhoneStatus()
+    /** Volume of each output, in the order given to [start]; 1 = unchanged. */
+    fun setOutputVolumes(gains: List<Float>) = nativeSetOutputVolumes(gains.toFloatArray())
+
+    /** A line per output, empty with a single ordinary one. */
+    val outputStatus: String get() = nativeOutputStatus()
+
+    /** One of several outputs went away or changed; a restart opens it again. */
+    val hasLostOutput: Boolean get() = nativeHasLostOutput()
 
     /** Peak |sample| since the last call (reading resets the meter). */
     fun readInputPeak(): Float = nativeReadInputPeak()
@@ -295,7 +308,7 @@ object AudioEngine {
     private external fun nativeGetOutputDeviceNames(): Array<String>
     private external fun nativeGetDefaultInputIndex(): Int
     private external fun nativeGetDefaultOutputIndex(): Int
-    private external fun nativeStart(inputIndex: Int, outputIndex: Int): Boolean
+    private external fun nativeStart(inputIndex: Int, outputs: IntArray, keepLoop: Boolean): Boolean
     private external fun nativeStop()
     private external fun nativeShutdown()
     private external fun nativeIsRunning(): Boolean
@@ -374,6 +387,8 @@ object AudioEngine {
     private external fun nativeLoadBank(data: ByteArray): Boolean
     private external fun nativeCanUndo(): Boolean
     private external fun nativeIsUndone(): Boolean
-    private external fun nativeSetLatencyMs(ms: Float)
-    private external fun nativePhoneStatus(): String?
+    private external fun nativeSetOutputLatencies(ms: FloatArray)
+    private external fun nativeSetOutputVolumes(gains: FloatArray)
+    private external fun nativeOutputStatus(): String
+    private external fun nativeHasLostOutput(): Boolean
 }

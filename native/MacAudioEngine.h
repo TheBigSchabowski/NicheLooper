@@ -10,8 +10,11 @@
 #include <vector>
 
 #include "AuPluginChain.h"
+#include "LoopAligner.h"
 #include "LooperEngine.h"
+#include "MacOutput.h"
 #include "NetSpeakers.h"
+#include "OutputVolume.h"
 
 /**
  * Full-duplex CoreAudio engine (via miniaudio) — the macOS counterpart of
@@ -21,8 +24,12 @@
  *
  * Device selection works by index into the most recent enumeration
  * (refreshDevices()); index < 0 selects the system default device. The last output
- * is not a device but phones on the Wi-Fi (NetSpeakers): then only the capture side is
- * opened, and the looper makes up for the phones' delay by itself.
+ * is not a device but phones on the Wi-Fi (NetSpeakers).
+ *
+ * With phones or with several outputs only the capture side is opened, and its callback
+ * hands the audio out ("routing"): to the phones and to a MacOutput per speaker. The live
+ * signal goes everywhere as early as possible, the loop waits for the slowest speaker
+ * (LoopAligner), and the looper makes up for that delay by itself.
  *
  * The audio callback is allocation-free, lock-free and log-free. All buffers
  * are sized in start(). Control values cross threads via atomics only.
@@ -52,10 +59,11 @@ public:
     int32_t defaultInputIndex();
     int32_t defaultOutputIndex();
 
-    // App thread. Opens + starts the duplex device on the given indices
-    // (into the last enumeration; < 0 = system default). Returns false (and
+    // App thread. Opens + starts the devices on the given indices (into the
+    // last enumeration; < 0 or an empty list = system default). keepLoop: only
+    // the devices change, the loop and all settings stay. Returns false (and
     // leaves everything closed) on any failure.
-    bool start(int32_t inputIndex, int32_t outputIndex);
+    bool start(int32_t inputIndex, const std::vector<int32_t>& outputs, bool keepLoop);
 
     // App thread. Stops and closes the device. Safe to call repeatedly.
     void stop();
@@ -109,11 +117,16 @@ public:
         mLoopFxMix.store(std::clamp(mix, 0.0f, 1.0f), std::memory_order_relaxed);
     }
 
-    // App thread: the phones playing right now, empty unless they are the output.
-    std::vector<NetSpeakers::Phone> phones() { return mPhones.phones(); }
-    bool phonesActive() const { return mPhonesActive.load(std::memory_order_relaxed); }
-    bool phonesBlocked() const { return mPhones.blocked(); }
-    double phonesDelaySeconds() const { return mPhones.delaySeconds(); }
+    // App thread: how late each output is heard, in the order given to start().
+    // 0 = as measured or reported by macOS (with a single output: no compensation).
+    void setOutputLatencies(const std::vector<float>& ms);
+    // App thread: volume of each output, same order, 1 = unchanged.
+    void setOutputVolumes(const std::vector<float>& gains);
+
+    // App thread: a line per output, empty with a single ordinary output.
+    std::string outputStatus();
+    // App thread: a speaker went away while others play on. Updated by refreshDevices().
+    bool hasLostOutput() const { return mLostOutput.load(std::memory_order_relaxed); }
 
     int32_t sampleRate() const { return mSampleRate; }
     int32_t framesPerBurst() const { return mFramesPerBurst; }
@@ -132,7 +145,7 @@ private:
 
     void onAudio(float* output, const float* input, int32_t numFrames);
     void processChunk(float* output, const float* input, int32_t numFrames);
-    void sendToPhones(int32_t numFrames);
+    void route(int32_t numFrames, float outGain, bool monitor);
 
     bool ensureContextLocked();
     void stopLocked();
@@ -144,7 +157,7 @@ private:
 
     // Last enumeration snapshot (guarded by mLock).
     std::vector<ma_device_id> mInputIds;
-    std::vector<ma_device_id> mOutputIds;
+    std::vector<ma_device_id> mOutputIds;  // without the phones
     std::vector<std::string> mInputNames;
     std::vector<std::string> mOutputNames;
     int32_t mDefaultInput = -1;
@@ -155,11 +168,28 @@ private:
     LooperEngine mLooper;
     PluginChainManager mPlugins;
 
+    // Routing. Everything but the atomics only changes while no device is open.
+    struct Speaker {
+        std::unique_ptr<MacOutput> output;
+        LoopAligner::Lane lane{};
+        std::unique_ptr<OutputVolume> volume = std::make_unique<OutputVolume>();
+    };
+    std::vector<Speaker> mSpeakers;
+    std::vector<MacOutput*> mByOrder;  // as given to start(), null for the phones
+    OutputVolume mOnlyVolume;          // the phones, or the single output without routing
     NetSpeakers mPhones;
-    std::atomic<bool> mPhonesActive{false};
+    LoopAligner::Lane mPhonesLane;
+    LoopAligner mAligner;
+    CaptureClock mClock;
+    bool mRouting = false;
+    bool mUsePhones = false;
+    std::atomic<bool> mLostOutput{false};
     double mInputLatency = 0.0;    // seconds, as reported by macOS
-    int64_t mPhoneFrame = 0;       // audio thread only
-    double mPhoneClock = 0.0;      // audio thread only, smoothed time of mPhoneFrame
+    int64_t mFrame = 0;            // audio thread only
+    double mFrameTime = 0.0;       // audio thread only, smoothed time of mFrame
+    std::vector<float> mLive;
+    std::vector<float> mLoopMix;
+    std::vector<float> mSpeakerMix;
 
     // Pre-allocated conversion buffers (sized in start()).
     std::vector<float> mMonoIn;

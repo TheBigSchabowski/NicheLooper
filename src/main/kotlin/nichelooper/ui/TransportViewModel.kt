@@ -19,6 +19,7 @@ import nichelooper.audio.ChainPresets
 import nichelooper.audio.DeviceStore
 import nichelooper.audio.DrumKitLoader
 import nichelooper.audio.LatencyStore
+import nichelooper.audio.VolumeStore
 import nichelooper.audio.LoopLibrary
 import nichelooper.audio.LoopSaver
 import nichelooper.audio.LooperCommand
@@ -44,7 +45,7 @@ data class TransportUiState(
     val inputDevices: List<String> = emptyList(),
     val outputDevices: List<String> = emptyList(),
     val selectedInput: String? = null,
-    val selectedOutput: String? = null,
+    val selectedOutputs: List<String> = emptyList(),  // several only on macOS
     val availablePlugins: List<String> = emptyList(),
     val pluginScanDone: Boolean = false,
     val chains: List<List<String>> = List(TransportViewModel.CHAIN_COUNT) { emptyList() },
@@ -78,7 +79,8 @@ data class TransportUiState(
     val canUndo: Boolean = false,
     val undone: Boolean = false,
     val latencies: Map<String, Int> = emptyMap(),  // ms per output device
-    val phoneStatus: String? = null,     // set while phones are the output
+    val volumes: Map<String, Int> = emptyMap(),    // percent per output device
+    val outputStatus: String = "",       // a line per output while there are phones or several
     val inputSilent: Boolean = false,    // not even noise: macOS withholds the input
     val autoLoopEnabled: Boolean = false,
     val autoLoopBars: Int = 4,           // 1..32
@@ -115,7 +117,8 @@ data class TransportUiState(
     val theme: ThemeSettings = ThemeSettings(),
     val themeDialogOpen: Boolean = false,
 ) {
-    val latencyMs: Int get() = latencies[selectedOutput] ?: 0
+    fun latencyMs(output: String): Int = latencies[output] ?: 0
+    fun volumePercent(output: String): Int = volumes[output] ?: 100
 }
 
 /**
@@ -138,6 +141,7 @@ class TransportViewModel {
     @Volatile
     private var wantedDevices = DeviceStore.load()
     private var silentPolls = 0
+    private var reopenAttempts = 0
 
     init {
         // Watch the device list (hot-plug); also does the very first
@@ -174,8 +178,9 @@ class TransportViewModel {
             val bpmKeys = BpmKeysStore.load()
             val theme = ThemeStore.load()
             val latencies = LatencyStore.load()
+            val volumes = VolumeStore.load()
             _uiState.update {
-                it.copy(keyBindings = loaded, bpmKeys = bpmKeys, theme = theme, latencies = latencies)
+                it.copy(keyBindings = loaded, bpmKeys = bpmKeys, theme = theme, latencies = latencies, volumes = volumes)
             }
         }
 
@@ -221,7 +226,7 @@ class TransportViewModel {
                             drumFilterReady = it.drumFilterReady && AudioEngine.isDrumFilterReady,
                             canUndo = AudioEngine.canUndo,
                             undone = AudioEngine.isUndone,
-                            phoneStatus = AudioEngine.phoneStatus,
+                            outputStatus = AudioEngine.outputStatus,
                             inputSilent = silentPolls * POLL_MS > 3000,
                             positionFrames = AudioEngine.positionFrames,
                             countInBar = AudioEngine.countInBar,
@@ -270,18 +275,37 @@ class TransportViewModel {
                 selectedInput = wantedDevices.input?.takeIf { it in inputs && !s.engineRunning }
                     ?: s.selectedInput?.takeIf { it in inputs }
                     ?: inputs.getOrNull(defaultIn) ?: inputs.firstOrNull(),
-                selectedOutput = wantedDevices.output?.takeIf { it in outputs && !s.engineRunning }
-                    ?: s.selectedOutput?.takeIf { it in outputs }
-                    ?: outputs.getOrNull(defaultOut) ?: outputs.firstOrNull(),
+                // While running, a speaker that went away stays chosen: it may come back.
+                selectedOutputs = s.selectedOutputs.takeIf { s.engineRunning && it.isNotEmpty() }
+                    ?: wantedDevices.outputs.filter { it in outputs }.ifEmpty { null }
+                    ?: s.selectedOutputs.filter { it in outputs }.ifEmpty { null }
+                    ?: listOfNotNull(outputs.getOrNull(defaultOut) ?: outputs.firstOrNull()),
             )
+        }
+        reopenLostOutput(outputs)
+    }
+
+    // One of several speakers was switched off and is back, or it changed its format.
+    private fun reopenLostOutput(outputs: List<String>) {
+        val state = _uiState.value
+        if (!state.engineRunning || !AudioEngine.hasLostOutput) {
+            reopenAttempts = 0
+        } else if (!state.selectedOutputs.all { it in outputs }) {
+            reopenAttempts = 0  // still away
+        } else if (reopenAttempts < 3) {
+            reopenAttempts++
+            restartIfRunning()
         }
     }
 
-    fun startEngine() {
+    fun startEngine() = startEngine(keepLoop = false)
+
+    private fun startEngine(keepLoop: Boolean) {
         if (_uiState.value.engineRunning) return
         if (!startInProgress.compareAndSet(false, true)) return
 
         scope.launch {
+            var opened: TransportUiState? = null
             try {
                 // Real drum samples must be staged before the streams open.
                 DrumKitLoader.ensureLoaded()
@@ -291,14 +315,25 @@ class TransportViewModel {
                 val state = _uiState.value
                 val inputIndex = state.selectedInput
                     ?.let { AudioEngine.inputDeviceNames.indexOf(it) } ?: -1
-                val outputIndex = state.selectedOutput
-                    ?.let { AudioEngine.outputDeviceNames.indexOf(it) } ?: -1
-                val ok = AudioEngine.start(inputIndex, outputIndex)
-                if (ok) {
+                val names = AudioEngine.outputDeviceNames
+                val present = state.selectedOutputs.filter { it in names }
+                val ok = AudioEngine.start(inputIndex, present.map(names::indexOf), keepLoop)
+                if (ok) opened = state
+                if (ok && keepLoop) {
+                    applyOutputs()
+                    _uiState.update {
+                        it.copy(
+                            engineRunning = true,
+                            sampleRate = AudioEngine.sampleRate,
+                            framesPerBurst = AudioEngine.framesPerBurst,
+                            errorMessage = null,
+                        )
+                    }
+                } else if (ok) {
                     // Re-apply UI-side settings to the fresh engine.
                     val s = _uiState.value
                     applyLoopMode(s)
-                    AudioEngine.setLatencyMs(s.latencyMs.toFloat())
+                    applyOutputs()
                     AudioEngine.setInputGain(s.inputGain)
                     AudioEngine.setOutputGain(s.outputGain)
                     AudioEngine.setBpm(s.bpm)
@@ -341,17 +376,23 @@ class TransportViewModel {
                     }
                 } else {
                     _uiState.update {
-                        it.copy(
-                            engineRunning = false,
-                            errorMessage = "Could not open duplex audio streams on " +
+                        it.withoutEngine(
+                            "Could not open duplex audio streams on " +
                                 "\"${state.selectedInput ?: "default"}\" → " +
-                                "\"${state.selectedOutput ?: "default"}\". " +
+                                "\"${state.selectedOutputs.joinToString(" + ").ifEmpty { "default" }}\". " +
                                 START_FAILED_HINT,
                         )
                     }
                 }
             } finally {
                 startInProgress.set(false)
+            }
+            // Another box was ticked while the devices were opening.
+            val now = _uiState.value
+            if (opened != null &&
+                (now.selectedInput != opened.selectedInput || now.selectedOutputs != opened.selectedOutputs)
+            ) {
+                restartIfRunning()
             }
         }
     }
@@ -361,41 +402,50 @@ class TransportViewModel {
     private fun stopEngine(error: String?) {
         scope.launch {
             AudioEngine.stop()
-            _uiState.update {
-                it.copy(
-                    engineRunning = false,
-                    drumFilterReady = false,
-                    canUndo = false,
-                    undone = false,
-                    phoneStatus = null,
-                    inputSilent = false,
-                    looperState = LooperState.EMPTY,
-                    positionFrames = 0,
-                    countInBar = 0,
-                    loopLengthFrames = 0,
-                    recordedBars = 0,
-                    barLengthFrames = 0,
-                    arrangementLength = 0,
-                    currentArrangementStep = 0,
-                    currentBarFrame = 0,
-                    arrangementStepMasks = emptyList(),
-                    barLevels = emptyList(),
-                    selectedArrangementStep = 0,
-                    errorMessage = error,
-                )
-            }
+            _uiState.update { it.withoutEngine(error) }
         }
     }
 
+    private fun TransportUiState.withoutEngine(error: String?) = copy(
+        engineRunning = false,
+        drumFilterReady = false,
+        canUndo = false,
+        undone = false,
+        outputStatus = "",
+        inputSilent = false,
+        looperState = LooperState.EMPTY,
+        positionFrames = 0,
+        countInBar = 0,
+        loopLengthFrames = 0,
+        recordedBars = 0,
+        barLengthFrames = 0,
+        arrangementLength = 0,
+        currentArrangementStep = 0,
+        currentBarFrame = 0,
+        arrangementStepMasks = emptyList(),
+        barLevels = emptyList(),
+        selectedArrangementStep = 0,
+        errorMessage = error,
+    )
+
     fun selectInputDevice(name: String) {
-        _uiState.update { it.copy(selectedInput = name) }
         rememberDevices(wantedDevices.copy(input = name))
+        _uiState.update { it.copy(selectedInput = name) }
         restartIfRunning()
     }
 
-    fun selectOutputDevice(name: String) {
-        _uiState.update { it.copy(selectedOutput = name) }
-        rememberDevices(wantedDevices.copy(output = name))
+    fun selectOutputDevice(name: String) = selectOutputs(listOf(name))
+
+    /** Adds the output to the playing ones or takes it away; the last one stays. */
+    fun toggleOutputDevice(name: String) {
+        val selected = _uiState.value.selectedOutputs
+        val next = if (name in selected) selected - name else selected + name
+        if (next.isNotEmpty()) selectOutputs(next)
+    }
+
+    private fun selectOutputs(names: List<String>) {
+        rememberDevices(wantedDevices.copy(outputs = names))  // first: refreshDevices() goes by it
+        _uiState.update { it.copy(selectedOutputs = names) }
         restartIfRunning()
     }
 
@@ -404,14 +454,13 @@ class TransportViewModel {
         scope.launch(Dispatchers.IO) { DeviceStore.save(devices) }
     }
 
-    // A device change while running moves the whole duplex engine (the
-    // current loop is lost, as on Android when re-plugging USB).
+    // A device change while running moves the whole engine, the loop stays.
     private fun restartIfRunning() {
         if (!_uiState.value.engineRunning) return
         scope.launch {
             AudioEngine.stop()
             _uiState.update { it.copy(engineRunning = false) }
-            startEngine()
+            startEngine(keepLoop = true)
         }
     }
 
@@ -653,10 +702,27 @@ class TransportViewModel {
     fun undo() = AudioEngine.sendCommand(LooperCommand.UNDO)
     fun stopLoop() = AudioEngine.sendCommand(LooperCommand.STOP)
 
-    fun setLatencyMs(ms: Int) {
-        val output = _uiState.value.selectedOutput ?: return
-        if (_uiState.value.engineRunning) AudioEngine.setLatencyMs(ms.toFloat())
+    fun setLatencyMs(output: String, ms: Int) {
         _uiState.update { it.copy(latencies = it.latencies + (output to ms)) }
+        if (_uiState.value.engineRunning) applyOutputs()
+    }
+
+    fun setOutputVolume(output: String, percent: Int) {
+        _uiState.update { it.copy(volumes = it.volumes + (output to percent)) }
+        if (_uiState.value.engineRunning) applyOutputs()
+    }
+
+    fun saveVolumes() {
+        val volumes = _uiState.value.volumes
+        scope.launch(Dispatchers.IO) { VolumeStore.save(volumes) }
+    }
+
+    // In the order the engine got the outputs: the chosen ones that are there.
+    private fun applyOutputs() {
+        val s = _uiState.value
+        val outputs = s.selectedOutputs.filter { it in s.outputDevices }
+        AudioEngine.setOutputLatencies(outputs.map { s.latencyMs(it).toFloat() })
+        AudioEngine.setOutputVolumes(outputs.map { s.volumePercent(it) / 100f })
     }
 
     fun saveLatencies() {

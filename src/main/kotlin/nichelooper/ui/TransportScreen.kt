@@ -28,6 +28,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilterChip
@@ -164,9 +165,11 @@ fun TransportScreen(viewModel: TransportViewModel) {
         DeviceCard(
             state = state,
             onSelectInput = viewModel::selectInputDevice,
-            onSelectOutput = viewModel::selectOutputDevice,
+            onSelectOutput = if (Platform.isMac) viewModel::toggleOutputDevice else viewModel::selectOutputDevice,
             onLatency = viewModel::setLatencyMs,
             onLatencyDone = viewModel::saveLatencies,
+            onVolume = viewModel::setOutputVolume,
+            onVolumeDone = viewModel::saveVolumes,
             onStart = viewModel::startEngine,
             onStop = viewModel::stopEngineByUser,
         )
@@ -486,8 +489,10 @@ private fun DeviceCard(
     state: TransportUiState,
     onSelectInput: (String) -> Unit,
     onSelectOutput: (String) -> Unit,
-    onLatency: (Int) -> Unit,
+    onLatency: (String, Int) -> Unit,
     onLatencyDone: () -> Unit,
+    onVolume: (String, Int) -> Unit,
+    onVolumeDone: () -> Unit,
     onStart: () -> Unit,
     onStop: () -> Unit,
 ) {
@@ -528,7 +533,7 @@ private fun DeviceCard(
             DeviceSelector(
                 label = "Input",
                 devices = state.inputDevices,
-                selected = state.selectedInput,
+                selected = listOfNotNull(state.selectedInput),
                 onSelect = onSelectInput,
             )
             if (state.inputSilent) {
@@ -547,38 +552,46 @@ private fun DeviceCard(
             DeviceSelector(
                 label = "Output",
                 devices = state.outputDevices,
-                selected = state.selectedOutput,
+                selected = state.selectedOutputs,
                 onSelect = onSelectOutput,
+                several = Platform.isMac,
             )
-            val phoneStatus = state.phoneStatus
-            if (phoneStatus != null) {
+            if (state.outputStatus.isNotEmpty()) {
                 Text(
-                    phoneStatus,
+                    state.outputStatus,
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
-            } else {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    Text("Latenzausgleich", style = MaterialTheme.typography.bodyMedium)
-                    Slider(
-                        value = state.latencyMs.toFloat(),
-                        onValueChange = { onLatency((it / 5f).roundToInt() * 5) },
-                        onValueChangeFinished = onLatencyDone,
-                        valueRange = 0f..400f,
-                        modifier = Modifier.weight(1f),
-                    )
-                    Text(
-                        "${state.latencyMs} ms",
-                        style = MaterialTheme.typography.bodyMedium,
-                        textAlign = TextAlign.End,
-                        modifier = Modifier.width(56.dp),
+            }
+            val speakers = state.selectedOutputs.filter { it != AudioEngine.PHONES_OUTPUT }
+            val several = state.selectedOutputs.size > 1
+            state.selectedOutputs.forEach { name ->
+                if (several) {
+                    Text(name, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+                }
+                val percent = state.volumePercent(name)
+                OutputSlider(
+                    "Lautstärke", percent, "$percent %", 200,
+                    onChange = { onVolume(name, it) },
+                    onDone = onVolumeDone,
+                )
+                if (name in speakers) {
+                    val ms = state.latencyMs(name)
+                    OutputSlider(
+                        "Latenzausgleich", ms, if (several && ms == 0) "auto" else "$ms ms", 400,
+                        onChange = { onLatency(name, it) },
+                        onDone = onLatencyDone,
                     )
                 }
+            }
+            if (speakers.isNotEmpty()) {
                 Text(
-                    "Für Bluetooth-Boxen: so viel später hörst du den Ton. Overdubs rücken um diesen Wert nach vorn.",
+                    if (several) {
+                        "Der Loop wartet auf den langsamsten Lautsprecher. Klingt einer trotzdem später, hier seine " +
+                            "Verzögerung einstellen."
+                    } else {
+                        "Für Bluetooth-Boxen: so viel später hörst du den Ton. Overdubs rücken um diesen Wert nach vorn."
+                    },
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -601,11 +614,42 @@ private fun DeviceCard(
 }
 
 @Composable
+private fun OutputSlider(
+    label: String,
+    value: Int,
+    text: String,
+    max: Int,
+    onChange: (Int) -> Unit,
+    onDone: () -> Unit,
+) {
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Text(label, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.width(120.dp))
+        Slider(
+            value = value.toFloat(),
+            onValueChange = { onChange((it / 5f).roundToInt() * 5) },
+            onValueChangeFinished = onDone,
+            valueRange = 0f..max.toFloat(),
+            modifier = Modifier.weight(1f),
+        )
+        Text(
+            text,
+            style = MaterialTheme.typography.bodyMedium,
+            textAlign = TextAlign.End,
+            modifier = Modifier.width(56.dp),
+        )
+    }
+}
+
+@Composable
 private fun DeviceSelector(
     label: String,
     devices: List<String>,
-    selected: String?,
+    selected: List<String>,
     onSelect: (String) -> Unit,
+    several: Boolean = false,  // the menu stays open and the entries get boxes to tick
 ) {
     var expanded by remember { mutableStateOf(false) }
     Row(
@@ -625,7 +669,7 @@ private fun DeviceSelector(
                 modifier = Modifier.fillMaxWidth(),
             ) {
                 Text(
-                    selected ?: "—",
+                    selected.joinToString(" + ").ifEmpty { "—" },
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
@@ -637,8 +681,13 @@ private fun DeviceSelector(
                 devices.forEach { name ->
                     DropdownMenuItem(
                         text = { Text(name) },
+                        leadingIcon = if (several) {
+                            { Checkbox(checked = name in selected, onCheckedChange = null) }
+                        } else {
+                            null
+                        },
                         onClick = {
-                            expanded = false
+                            if (!several) expanded = false
                             onSelect(name)
                         },
                     )

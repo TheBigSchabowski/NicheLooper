@@ -60,8 +60,11 @@ Java_nichelooper_audio_AudioEngine_nativeGetDefaultOutputIndex(JNIEnv* /*env*/, 
 
 JNIEXPORT jboolean JNICALL
 Java_nichelooper_audio_AudioEngine_nativeStart(
-        JNIEnv* /*env*/, jobject /*thiz*/, jint inputIndex, jint outputIndex) {
-    return gEngine.start(inputIndex, outputIndex) ? JNI_TRUE : JNI_FALSE;
+        JNIEnv* env, jobject /*thiz*/, jint inputIndex, jintArray outputs, jboolean keepLoop) {
+    std::vector<jint> list(static_cast<size_t>(env->GetArrayLength(outputs)));
+    env->GetIntArrayRegion(outputs, 0, static_cast<jsize>(list.size()), list.data());
+    return gEngine.start(inputIndex, std::vector<int32_t>(list.begin(), list.end()), keepLoop == JNI_TRUE)
+            ? JNI_TRUE : JNI_FALSE;
 }
 
 JNIEXPORT void JNICALL
@@ -550,7 +553,7 @@ Java_nichelooper_audio_AudioEngine_nativeLoadBank(
     return ok ? JNI_TRUE : JNI_FALSE;
 }
 
-// ---- Undo, latency, phone speakers ----------------------------------------
+// ---- Undo, latency, outputs ------------------------------------------------
 
 JNIEXPORT jboolean JNICALL
 Java_nichelooper_audio_AudioEngine_nativeCanUndo(JNIEnv* /*env*/, jobject /*thiz*/) {
@@ -562,44 +565,30 @@ Java_nichelooper_audio_AudioEngine_nativeIsUndone(JNIEnv* /*env*/, jobject /*thi
     return gEngine.looper().isUndone() ? JNI_TRUE : JNI_FALSE;
 }
 
+// In the order of the outputs given to nativeStart().
 JNIEXPORT void JNICALL
-Java_nichelooper_audio_AudioEngine_nativeSetLatencyMs(JNIEnv* /*env*/, jobject /*thiz*/, jfloat ms) {
-#if defined(__APPLE__)
-    if (gEngine.phonesActive()) {
-        return;  // measured, see MacAudioEngine::sendToPhones()
-    }
-#endif
-    gEngine.looper().setLatencyFrames(static_cast<int32_t>(ms * 0.001f * static_cast<float>(gEngine.sampleRate())));
+Java_nichelooper_audio_AudioEngine_nativeSetOutputLatencies(JNIEnv* env, jobject /*thiz*/, jfloatArray ms) {
+    std::vector<jfloat> list(static_cast<size_t>(env->GetArrayLength(ms)));
+    env->GetFloatArrayRegion(ms, 0, static_cast<jsize>(list.size()), list.data());
+    gEngine.setOutputLatencies(std::vector<float>(list.begin(), list.end()));
 }
 
-// null unless phones are the output.
+JNIEXPORT void JNICALL
+Java_nichelooper_audio_AudioEngine_nativeSetOutputVolumes(JNIEnv* env, jobject /*thiz*/, jfloatArray gains) {
+    std::vector<jfloat> list(static_cast<size_t>(env->GetArrayLength(gains)));
+    env->GetFloatArrayRegion(gains, 0, static_cast<jsize>(list.size()), list.data());
+    gEngine.setOutputVolumes(std::vector<float>(list.begin(), list.end()));
+}
+
+// A line per output; empty with a single ordinary one.
 JNIEXPORT jstring JNICALL
-Java_nichelooper_audio_AudioEngine_nativePhoneStatus(JNIEnv* env, jobject /*thiz*/) {
-#if defined(__APPLE__)
-    if (gEngine.phonesActive()) {
-        if (gEngine.phonesBlocked()) {
-            return env->NewStringUTF("macOS blockiert: Lokales Netzwerk f\u00fcr NicheLooper erlauben");
-        }
-        std::string text;
-        for (const auto& phone : gEngine.phones()) {
-            static const char* const sides[] = {"links", "stereo", "rechts"};
-            std::string name = phone.name;  // from the network, and maybe cut within a character
-            for (char& c : name) {
-                if (c < 0x20 || c == 0x7f) {
-                    c = '?';
-                }
-            }
-            text += (text.empty() ? "" : ", ") + name + " (" + sides[phone.side] + ")";
-        }
-        if (text.empty()) {
-            return env->NewStringUTF("Warte auf die Handy-App \u2026");
-        }
-        text += " \u00b7 " + std::to_string(static_cast<int>(gEngine.phonesDelaySeconds() * 1000.0 + 0.5)) + " ms";
-        return env->NewStringUTF(text.c_str());
-    }
-#endif
-    (void)env;
-    return nullptr;
+Java_nichelooper_audio_AudioEngine_nativeOutputStatus(JNIEnv* env, jobject /*thiz*/) {
+    return env->NewStringUTF(gEngine.outputStatus().c_str());
+}
+
+JNIEXPORT jboolean JNICALL
+Java_nichelooper_audio_AudioEngine_nativeHasLostOutput(JNIEnv* /*env*/, jobject /*thiz*/) {
+    return gEngine.hasLostOutput() ? JNI_TRUE : JNI_FALSE;
 }
 
 // ---- Process shutdown -----------------------------------------------------
